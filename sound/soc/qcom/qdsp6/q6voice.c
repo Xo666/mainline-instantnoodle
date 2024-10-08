@@ -41,7 +41,9 @@ struct q6voice {
 static inline struct q6voice_session *session_create(enum q6voice_path_type type,
 						     int tx_port, int rx_port)
 {
-	return q6cvp_session_create(type, tx_port, rx_port);
+	return q6cvp_session_create(type, tx_port, rx_port,
+				    VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS,
+				    VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT);
 }
 
 static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
@@ -50,7 +52,7 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 {
 	struct q6voice_session *cvp;
 
-	cvp = q6cvp_session_create_v3(type, tx_port, rx_port);
+	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
 	if (cvp == NULL)
 		return NULL;
 
