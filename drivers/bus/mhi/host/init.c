@@ -127,6 +127,27 @@ static ssize_t soc_reset_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(soc_reset);
 
+static ssize_t sfr_show(struct device *dev,
+			struct device_attribute *attr,
+			char *buf)
+{
+	struct mhi_device *mhi_dev = to_mhi_device(dev);
+	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
+	struct mhi_sfr_info *sfr_info = mhi_cntrl->mhi_sfr;
+
+	if (!sfr_info)
+		return sysfs_emit(buf, "not supported\n");
+
+	if (sfr_info->buf_addr && ((char *)sfr_info->buf_addr)[0]) {
+		memcpy(sfr_info->str, sfr_info->buf_addr, sfr_info->len);
+		sfr_info->str[sfr_info->len - 1] = '\0';
+	}
+
+	return sysfs_emit(buf, "%s\n",
+			  sfr_info->str[0] ? sfr_info->str : "empty");
+}
+static DEVICE_ATTR_RO(sfr);
+
 static ssize_t trigger_edl_store(struct device *dev,
 			       struct device_attribute *attr,
 			       const char *buf, size_t count)
@@ -155,6 +176,7 @@ static struct attribute *mhi_dev_attrs[] = {
 	&dev_attr_serial_number.attr,
 	&dev_attr_oem_pk_hash.attr,
 	&dev_attr_soc_reset.attr,
+	&dev_attr_sfr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(mhi_dev);
@@ -928,6 +950,52 @@ error_ev_cfg:
 	return ret;
 }
 
+int mhi_init_sfr(struct mhi_controller *mhi_cntrl)
+{
+	struct mhi_sfr_info *sfr_info = mhi_cntrl->mhi_sfr;
+	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+	int ret;
+
+	if (!sfr_info)
+		return 0;
+
+	memset(sfr_info->str, 0, sfr_info->len);
+
+	if (!sfr_info->buf_addr) {
+		sfr_info->buf_addr = dma_alloc_coherent(mhi_cntrl->cntrl_dev,
+							sfr_info->len,
+							&sfr_info->dma_addr,
+							GFP_KERNEL);
+		if (!sfr_info->buf_addr) {
+			dev_err(dev, "Failed to allocate memory for SFR\n");
+			return -ENOMEM;
+		}
+	} else {
+		memset(sfr_info->buf_addr, 0, sfr_info->len);
+	}
+
+	init_completion(&sfr_info->completion);
+
+	ret = mhi_send_cmd(mhi_cntrl, NULL, MHI_CMD_SFR_CFG);
+	if (ret) {
+		dev_err(dev, "Failed to send SFR cfg cmd: %d\n", ret);
+		return ret;
+	}
+
+	ret = wait_for_completion_timeout(&sfr_info->completion,
+					  msecs_to_jiffies(mhi_cntrl->timeout_ms));
+	if (!ret || sfr_info->ccs != MHI_EV_CC_SUCCESS) {
+		dev_err(dev, "Failed to get SFR cfg cmd completion (ret=%d ccs=0x%x)\n",
+			ret, sfr_info->ccs);
+		return -EIO;
+	}
+
+	dev_info(dev, "MHI SFR configured (iova=%pad len=%zu)\n",
+		 &sfr_info->dma_addr, sfr_info->len);
+
+	return 0;
+}
+
 int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 			    const struct mhi_controller_config *config)
 {
@@ -1047,6 +1115,21 @@ int mhi_register_controller(struct mhi_controller *mhi_cntrl,
 
 	mhi_cntrl->mhi_dev = mhi_dev;
 
+	if (mhi_cntrl->sfr_len) {
+		struct mhi_sfr_info *sfr_info;
+
+		sfr_info = kzalloc(sizeof(*sfr_info), GFP_KERNEL);
+		if (sfr_info) {
+			sfr_info->str = kzalloc(mhi_cntrl->sfr_len, GFP_KERNEL);
+			if (sfr_info->str) {
+				sfr_info->len = mhi_cntrl->sfr_len;
+				mhi_cntrl->mhi_sfr = sfr_info;
+			} else {
+				kfree(sfr_info);
+			}
+		}
+	}
+
 	mhi_create_debugfs(mhi_cntrl);
 
 	return 0;
@@ -1082,6 +1165,11 @@ void mhi_unregister_controller(struct mhi_controller *mhi_cntrl)
 		sysfs_remove_file(&mhi_dev->dev.kobj, &dev_attr_trigger_edl.attr);
 
 	destroy_workqueue(mhi_cntrl->hiprio_wq);
+	if (mhi_cntrl->mhi_sfr) {
+		kfree(mhi_cntrl->mhi_sfr->str);
+		kfree(mhi_cntrl->mhi_sfr);
+		mhi_cntrl->mhi_sfr = NULL;
+	}
 	kfree(mhi_cntrl->mhi_cmd);
 	kfree(mhi_cntrl->mhi_event);
 

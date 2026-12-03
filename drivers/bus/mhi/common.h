@@ -141,6 +141,12 @@
 						    FIELD_PREP(GENMASK(23, 16),         \
 							       MHI_CMD_START_CHAN))
 
+/* Subsystem Failure Reason (SFR) configuration command */
+#define MHI_TRE_CMD_SFR_CFG_PTR(ptr)	cpu_to_le64(ptr)
+#define MHI_TRE_CMD_SFR_CFG_DWORD0(len)	cpu_to_le32(len)
+#define MHI_TRE_CMD_SFR_CFG_DWORD1	cpu_to_le32(FIELD_PREP(GENMASK(23, 16), \
+							       MHI_CMD_SFR_CFG))
+
 #define MHI_TRE_GET_DWORD(tre, word)	le32_to_cpu((tre)->dword[(word)])
 #define MHI_TRE_GET_CMD_CHID(tre)	FIELD_GET(GENMASK(31, 24), MHI_TRE_GET_DWORD(tre, 1))
 #define MHI_TRE_GET_CMD_TYPE(tre)	FIELD_GET(GENMASK(23, 16), MHI_TRE_GET_DWORD(tre, 1))
@@ -250,6 +256,7 @@ enum mhi_cmd_type {
 	MHI_CMD_RESET_CHAN = 16,
 	MHI_CMD_STOP_CHAN = 17,
 	MHI_CMD_START_CHAN = 18,
+	MHI_CMD_SFR_CFG = 73,
 };
 
 #define EV_CTX_RESERVED_MASK		GENMASK(7, 0)

@@ -29,6 +29,15 @@ struct bhi_vec_entry {
 	__le64 size;
 };
 
+struct mhi_sfr_info {
+	void *buf_addr;
+	dma_addr_t dma_addr;
+	size_t len;
+	char *str;
+	enum mhi_ev_ccs ccs;
+	struct completion completion;
+};
+
 enum mhi_fw_load_type {
 	MHI_FW_LOAD_BHI,	/* BHI only in PBL */
 	MHI_FW_LOAD_BHIE,	/* BHIe only in PBL */
@@ -74,7 +83,12 @@ extern const char * const mhi_ee_str[MHI_EE_MAX];
 
 #define MHI_IN_PBL(ee) (ee == MHI_EE_PBL || ee == MHI_EE_PTHRU || \
 			ee == MHI_EE_EDL)
-#define MHI_POWER_UP_CAPABLE(ee) (MHI_IN_PBL(ee) || ee == MHI_EE_AMSS)
+static inline bool mhi_power_up_capable(struct mhi_controller *mhi_cntrl,
+					enum mhi_ee_type ee)
+{
+	return MHI_IN_PBL(ee) || ee == MHI_EE_AMSS ||
+	       (mhi_cntrl->sbl_quirks && ee == MHI_EE_SBL);
+}
 #define MHI_FW_LOAD_CAPABLE(ee) (ee == MHI_EE_PBL || ee == MHI_EE_EDL)
 #define MHI_IN_MISSION_MODE(ee) (ee == MHI_EE_AMSS || ee == MHI_EE_WFW || \
 				 ee == MHI_EE_FP)
@@ -385,6 +399,7 @@ void mhi_ring_chan_db(struct mhi_controller *mhi_cntrl,
 
 /* Initialization methods */
 int mhi_init_mmio(struct mhi_controller *mhi_cntrl);
+int mhi_init_sfr(struct mhi_controller *mhi_cntrl);
 int mhi_rddm_prepare(struct mhi_controller *mhi_cntrl,
 		      struct image_info *img_info);
 void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl);
@@ -410,6 +425,7 @@ void mhi_uevent_notify(struct mhi_controller *mhi_cntrl, enum mhi_ee_type ee);
 /* ISR handlers */
 irqreturn_t mhi_irq_handler(int irq_number, void *dev);
 irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *dev);
+void mhi_poll_event_rings(struct mhi_controller *mhi_cntrl);
 irqreturn_t mhi_intvec_handler(int irq_number, void *dev);
 
 int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,

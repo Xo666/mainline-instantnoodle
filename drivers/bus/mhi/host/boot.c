@@ -554,6 +554,24 @@ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
 	fw_sz = firmware->size;
 
 skip_req_fw:
+	/*
+	 * Clear stale MHI context base addresses before BHI firmware load.
+	 * On warm reboot the modem retains MMIO register values from the
+	 * previous boot. After BHI loads sbl1.mbn, the modem SBL reads
+	 * CCABAP/ECABAP/CRCBAP to find host ring buffers. Stale IOVAs
+	 * from the previous boot's DMA allocations cause SMMU translation
+	 * faults. Zero these registers so the SBL finds no valid context
+	 * until mhi_init_mmio() programs fresh values.
+	 */
+	if (mhi_cntrl->sbl_quirks) {
+		mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CCABAP_LOWER, 0);
+		mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CCABAP_HIGHER, 0);
+		mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, ECABAP_LOWER, 0);
+		mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, ECABAP_HIGHER, 0);
+		mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CRCBAP_LOWER, 0);
+		mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CRCBAP_HIGHER, 0);
+	}
+
 	fw_load_type = mhi_fw_load_type_get(mhi_cntrl);
 	if (fw_load_type == MHI_FW_LOAD_BHIE)
 		ret = mhi_load_image_bhie(mhi_cntrl, fw_data, size);
@@ -602,6 +620,28 @@ fw_load_ready_state:
 	if (ret) {
 		dev_err(dev, "MHI did not enter READY state\n");
 		goto error_ready_state;
+	}
+
+	/*
+	 * If the device already transitioned to SBL during BHI firmware
+	 * download (before event rings were set up), the EE event was lost.
+	 * Check current EE and manually queue the SBL transition if needed.
+	 */
+	if (mhi_cntrl->sbl_quirks) {
+		write_lock_irq(&mhi_cntrl->pm_lock);
+		if (MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state)) {
+			enum mhi_ee_type current_ee = mhi_get_exec_env(mhi_cntrl);
+
+			if (current_ee == MHI_EE_SBL) {
+				mhi_cntrl->ee = current_ee;
+				write_unlock_irq(&mhi_cntrl->pm_lock);
+				dev_info(dev, "Device already in SBL, queuing transition\n");
+				mhi_queue_state_transition(mhi_cntrl,
+							   DEV_ST_TRANSITION_SBL);
+				return;
+			}
+		}
+		write_unlock_irq(&mhi_cntrl->pm_lock);
 	}
 
 	dev_info(dev, "Wait for device to enter SBL or Mission mode\n");
