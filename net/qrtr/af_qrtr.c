@@ -357,7 +357,8 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	hdr->src_node_id = cpu_to_le32(from->sq_node);
 	hdr->src_port_id = cpu_to_le32(from->sq_port);
 	if (to->sq_port == QRTR_PORT_CTRL) {
-		hdr->dst_node_id = cpu_to_le32(node->nid);
+		hdr->dst_node_id = cpu_to_le32(to->sq_node == QRTR_NODE_BCAST ?
+					       node->nid : to->sq_node);
 		hdr->dst_port_id = cpu_to_le32(QRTR_PORT_CTRL);
 	} else {
 		hdr->dst_node_id = cpu_to_le32(to->sq_node);
@@ -875,6 +876,54 @@ static int qrtr_local_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	return 0;
 }
 
+static void qrtr_bcast_node(struct qrtr_node *node, struct sk_buff *skb,
+			    int type, struct sockaddr_qrtr *from,
+			    struct sockaddr_qrtr *to)
+{
+	struct radix_tree_iter iter;
+	struct sockaddr_qrtr dst = *to;
+	unsigned int nids[16];
+	unsigned int count = 0;
+	unsigned long flags;
+	void __rcu **slot;
+	unsigned int i;
+
+	if (to->sq_port != QRTR_PORT_CTRL || to->sq_node != QRTR_NODE_BCAST) {
+		qrtr_node_enqueue(node, skb, type, from, to);
+		return;
+	}
+
+	spin_lock_irqsave(&qrtr_nodes_lock, flags);
+	radix_tree_for_each_slot(slot, &qrtr_nodes, &iter, 0) {
+		if (*slot == node && count < ARRAY_SIZE(nids))
+			nids[count++] = iter.index;
+	}
+	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
+
+	if (!count) {
+		qrtr_node_enqueue(node, skb, type, from, to);
+		return;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct sk_buff *skbn;
+
+		if (i + 1 == count) {
+			skbn = skb;
+		} else {
+			skbn = pskb_copy(skb, GFP_KERNEL);
+			if (!skbn) {
+				kfree_skb(skb);
+				break;
+			}
+			if (skb->sk)
+				skb_set_owner_w(skbn, skb->sk);
+		}
+		dst.sq_node = nids[i];
+		qrtr_node_enqueue(node, skbn, type, from, &dst);
+	}
+}
+
 /* Queue packet for broadcast. */
 static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			      int type, struct sockaddr_qrtr *from,
@@ -888,7 +937,7 @@ static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		if (!skbn)
 			break;
 		skb_set_owner_w(skbn, skb->sk);
-		qrtr_node_enqueue(node, skbn, type, from, to);
+		qrtr_bcast_node(node, skbn, type, from, to);
 	}
 	mutex_unlock(&qrtr_node_lock);
 
