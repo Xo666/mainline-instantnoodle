@@ -54,6 +54,17 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		stdout-path = "serial0:115200n8";
+
+		framebuffer: framebuffer@9c000000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0x9c000000 0 0x2300000>;
+			width = <1080>;
+			height = <2400>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+		};
 	};
 
 	thermal-zones {
@@ -2206,4 +2217,18 @@
 
 &usb_1_qmpphy_out {
 	remote-endpoint = <&pm8150b_typec_ss_in>;
+};
+
+&i2c5 {
+	status = "okay";
+
+	charger@66 {
+		compatible = "ti,bq25980";
+		reg = <0x66>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <15 IRQ_TYPE_EDGE_FALLING>;
+
+		monitored-battery = <&battery>;
+	};
 };
