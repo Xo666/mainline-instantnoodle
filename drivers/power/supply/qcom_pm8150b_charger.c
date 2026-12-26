@@ -266,14 +266,15 @@
 #define CURRENT_SCALE_FACTOR		50000
 /* clang-format on */
 
+/* BATTERY_CHARGER_STATUS_1, the SMB5 order differs from SMB2 */
 enum charger_status {
-	TRICKLE_CHARGE = 0,
+	INHIBIT_CHARGE = 0,
+	TRICKLE_CHARGE,
 	PRE_CHARGE,
-	FAST_CHARGE,
 	FULLON_CHARGE,
 	TAPER_CHARGE,
 	TERMINATE_CHARGE,
-	INHIBIT_CHARGE,
+	PAUSE_CHARGE,
 	DISABLE_CHARGE,
 };
 
@@ -432,11 +433,11 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
 	switch (stat[0]) {
 	case TRICKLE_CHARGE:
 	case PRE_CHARGE:
-	case FAST_CHARGE:
 	case FULLON_CHARGE:
 	case TAPER_CHARGE:
 		*val = POWER_SUPPLY_STATUS_CHARGING;
 		return rc;
+	case PAUSE_CHARGE:
 	case DISABLE_CHARGE:
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		return rc;
