@@ -252,9 +252,12 @@
 #define AICL_RERUN_TIME_MASK			GENMASK(1, 0)
 
 #define SDP_CURRENT_UA			500000
-#define CDP_CURRENT_UA			3000000
+#define CDP_CURRENT_UA			1500000
 #define DCP_CURRENT_UA			3300000
 #define CURRENT_MAX_UA			DCP_CURRENT_UA
+
+/* Attempts to get a charger type result before staying at SDP_CURRENT_UA */
+#define APSD_MAX_RETRIES		5
 
 /* pmi8150b registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR		50000
@@ -285,6 +288,8 @@ struct smb5_register {
  * @regmap:		Register map
  * @batt_info:		Battery data from DT
  * @status_change_work: Worker to handle plug/unplug events
+ * @apsd_retries:	Charger detection retries since the last plug event
+ * @initialized:	Probe is done, status_change_work may be scheduled
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -299,6 +304,8 @@ struct smb5_chip {
 	struct power_supply_battery_info *batt_info;
 
 	struct delayed_work status_change_work;
+	unsigned int apsd_retries;
+	bool initialized;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -337,7 +344,8 @@ static int smb5_get_prop_usb_online(struct smb5_chip *chip, int *val)
 
 /*
  * Qualcomm "automatic power source detection" aka APSD
- * tells us what type of charger we're connected to.
+ * tells us what type of charger we're connected to. Returns -EAGAIN while
+ * the detection is still running.
  */
 static int smb5_apsd_get_charger_type(struct smb5_chip *chip, int *val)
 {
@@ -357,9 +365,8 @@ static int smb5_apsd_get_charger_type(struct smb5_chip *chip, int *val)
 		return rc;
 	}
 	if (!(apsd_stat & APSD_DTC_STATUS_DONE_BIT)) {
-		dev_err(chip->dev, "Apsd not ready");
-		*val = POWER_SUPPLY_USB_TYPE_DCP;
-		return 0;
+		dev_dbg(chip->dev, "Apsd not ready\n");
+		return -EAGAIN;
 	}
 
 	rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &stat);
@@ -374,16 +381,19 @@ static int smb5_apsd_get_charger_type(struct smb5_chip *chip, int *val)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
 	} else if (stat & DCP_CHARGER_BIT){
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	} else if (stat & OCP_CHARGER_BIT){
-		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	} else if (stat & FLOAT_CHARGER_BIT){
-		*val = POWER_SUPPLY_USB_TYPE_DCP;
 	} else if (stat & QC_2P0_BIT){
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
 	} else if (stat & QC_3P0_BIT){
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	} else {
+	} else if (stat & SDP_CHARGER_BIT) {
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
+	} else {
+		/*
+		 * OCP or FLOAT. When plugged in at runtime, a computer is
+		 * reported as either one and a wall charger as OCP as well,
+		 * so this does not tell how much the source can supply.
+		 */
+		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	}
 
 	return 0;
@@ -462,9 +472,28 @@ static int smb5_set_current_limit(struct smb5_chip *chip, unsigned int val)
 		val_raw);
 }
 
+/*
+ * Current offered through USB Power Delivery or the Type-C Rp level. Returns 0
+ * if the source only advertises default USB power, or if there is no Type-C
+ * port controller to ask.
+ */
+static unsigned int smb5_get_typec_limit(struct smb5_chip *chip)
+{
+	union power_supply_propval val;
+	int rc;
+
+	rc = power_supply_get_property_from_supplier(chip->chg_psy,
+						     POWER_SUPPLY_PROP_CURRENT_MAX,
+						     &val);
+	if (rc < 0 || val.intval <= 0)
+		return 0;
+
+	return min_t(unsigned int, val.intval, CURRENT_MAX_UA);
+}
+
 static void smb5_status_change_work(struct work_struct *work)
 {
-	unsigned int charger_type, current_ua;
+	unsigned int charger_type, current_ua, typec_ua, stat;
 	int usb_online = 0;
 	int count, rc;
 	struct smb5_chip *chip;
@@ -483,17 +512,31 @@ static void smb5_status_change_work(struct work_struct *work)
 		msleep(100);
 	}
 
-	if (rc < 0 && rc != -EAGAIN) {
-		dev_err(chip->dev, "get charger type failed: %d\n", rc);
-		return;
-	}
+	typec_ua = smb5_get_typec_limit(chip);
 
 	if (rc < 0) {
-		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-					APSD_RERUN_BIT, APSD_RERUN_BIT);
+		/* Never draw more than any USB port supplies on a guess */
+		current_ua = typec_ua ?: SDP_CURRENT_UA;
+		smb5_set_current_limit(chip, current_ua);
+
+		if (rc != -EAGAIN) {
+			dev_err(chip->dev, "get charger type failed: %d\n", rc);
+			return;
+		}
+
+		if (chip->apsd_retries >= APSD_MAX_RETRIES) {
+			dev_warn(chip->dev,
+				 "charger detection did not finish, staying at %u mA\n",
+				 current_ua / 1000);
+			return;
+		}
+
+		/* Let a running detection finish before restarting it */
+		if (chip->apsd_retries++)
+			regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+					   APSD_RERUN_BIT, APSD_RERUN_BIT);
 		schedule_delayed_work(&chip->status_change_work,
 				      msecs_to_jiffies(1000));
-		dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
 		return;
 	}
 
@@ -510,7 +553,15 @@ static void smb5_status_change_work(struct work_struct *work)
 		break;
 	}
 
+	/* USB-C gives PD and Rp advertisements precedence over BC1.2 */
+	if (typec_ua)
+		current_ua = typec_ua;
+
 	smb5_set_current_limit(chip, current_ua);
+	if (!regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &stat))
+		dev_info(chip->dev,
+			 "APSD result 0x%02x, USB-C %u mA, input limit %u mA\n",
+			 stat, typec_ua / 1000, current_ua / 1000);
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -577,6 +628,7 @@ static int smb5_get_property(struct power_supply *psy,
 			     union power_supply_propval *val)
 {
 	struct smb5_chip *chip = power_supply_get_drvdata(psy);
+	int rc;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_MANUFACTURER:
@@ -600,7 +652,13 @@ static int smb5_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb5_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		return smb5_apsd_get_charger_type(chip, &val->intval);
+		rc = smb5_apsd_get_charger_type(chip, &val->intval);
+		if (rc == -EAGAIN) {
+			/* An error would suppress the whole uevent */
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			return 0;
+		}
+		return rc;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -654,6 +712,13 @@ static irqreturn_t smb5_handle_usb_plugin(int irq, void *data)
 {
 	struct smb5_chip *chip = data;
 
+	/*
+	 * The limit register keeps the value of the previous source. Go back
+	 * to the safe default until the new one has been identified.
+	 */
+	smb5_set_current_limit(chip, SDP_CURRENT_UA);
+	chip->apsd_retries = 0;
+
 	power_supply_changed(chip->chg_psy);
 
 	schedule_delayed_work(&chip->status_change_work,
@@ -686,6 +751,15 @@ static irqreturn_t smb5_handle_wdog_bark(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* The Type-C port controller has a new contract or source advertisement */
+static void smb5_external_power_changed(struct power_supply *psy)
+{
+	struct smb5_chip *chip = power_supply_get_drvdata(psy);
+
+	if (chip->initialized)
+		schedule_delayed_work(&chip->status_change_work, 0);
+}
+
 static const struct power_supply_desc smb5_psy_desc = {
 	.name = "pmi8998_charger",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -698,6 +772,7 @@ static const struct power_supply_desc smb5_psy_desc = {
 	.get_property = smb5_get_property,
 	.set_property = smb5_set_property,
 	.property_is_writeable = smb5_property_is_writable,
+	.external_power_changed = smb5_external_power_changed,
 };
 
 /* Init sequence derived from vendor downstream driver */
@@ -915,6 +990,7 @@ static int smb5_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, chip);
 
 	/* Initialise charger state */
+	chip->initialized = true;
 	schedule_delayed_work(&chip->status_change_work, 0);
 
 	return 0;
