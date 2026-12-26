@@ -259,6 +259,16 @@
 #define DCP_CURRENT_UA			3300000
 #define CURRENT_MAX_UA			DCP_CURRENT_UA
 
+/* Fuel gauge of PM8150B, not relative to the charger base */
+#define FG_BATT_SOC_EN_CTL		0x4046
+
+/* End of charge with an external fuel gauge, as in the OnePlus 8 vendor driver */
+#define FULL_CURRENT_UA			220000
+#define FULL_VOLTAGE_MARGIN_UV		50000
+#define RECHARGE_VOLTAGE_DROP_UV	100000
+#define FULL_CHECK_COUNT		6
+#define FULL_CHECK_INTERVAL_MS		5000
+
 /* Attempts to get a charger type result before staying at SDP_CURRENT_UA */
 #define APSD_MAX_RETRIES		5
 
@@ -297,6 +307,11 @@ struct smb5_register {
  * @status_change_work: Worker to handle plug/unplug events
  * @apsd_retries:	Charger detection retries since the last plug event
  * @initialized:	Probe is done, status_change_work may be scheduled
+ * @external_gauge:	The battery current is measured by another fuel gauge
+ * @gauge:		External fuel gauge, NULL until it is available
+ * @full_check_work:	Worker to end the charge with an external fuel gauge
+ * @full_count:		Consecutive checks that found the battery full
+ * @full:		Charging was stopped because the battery is full
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -313,6 +328,13 @@ struct smb5_chip {
 	struct delayed_work status_change_work;
 	unsigned int apsd_retries;
 	bool initialized;
+
+	bool external_gauge;
+	struct power_supply *gauge;
+	struct delayed_work full_check_work;
+	unsigned int full_count;
+	bool full;
+
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -416,6 +438,11 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
 	if (!usb_online) {
 		*val = POWER_SUPPLY_STATUS_DISCHARGING;
 		return rc;
+	}
+
+	if (chip->full) {
+		*val = POWER_SUPPLY_STATUS_FULL;
+		return 0;
 	}
 
 	rc = regmap_bulk_read(chip->regmap,
@@ -570,6 +597,108 @@ static void smb5_status_change_work(struct work_struct *work)
 			 "APSD result 0x%02x, USB-C %u mA, input limit %u mA\n",
 			 stat, typec_ua / 1000, current_ua / 1000);
 	power_supply_changed(chip->chg_psy);
+}
+
+static void smb5_set_full(struct smb5_chip *chip, bool full)
+{
+	int rc;
+
+	chip->full_count = 0;
+	if (chip->full == full)
+		return;
+
+	rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+				CHARGING_ENABLE_CMD_BIT,
+				full ? 0 : CHARGING_ENABLE_CMD_BIT);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't %s charging rc=%d\n",
+			full ? "stop" : "start", rc);
+		return;
+	}
+
+	chip->full = full;
+	dev_info(chip->dev, "%s\n", full ? "battery full, charging stopped" :
+					   "charging enabled again");
+	power_supply_changed(chip->chg_psy);
+}
+
+/*
+ * The charger ends the charge on the current that the fuel gauge of the PMIC
+ * measures. With an external fuel gauge that one is off, ask the other one.
+ */
+static void smb5_full_check_work(struct work_struct *work)
+{
+	struct smb5_chip *chip = container_of(work, struct smb5_chip,
+					      full_check_work.work);
+	int max_uv = chip->batt_info->voltage_max_design_uv;
+	union power_supply_propval uv, ua;
+	struct power_supply *gauge;
+	int usb_online = 0;
+
+	smb5_get_prop_usb_online(chip, &usb_online);
+	if (!usb_online) {
+		smb5_set_full(chip, false);
+		return;
+	}
+
+	if (!chip->gauge) {
+		gauge = power_supply_get_by_reference(dev_fwnode(chip->dev),
+						      "qcom,fuel-gauge");
+		if (!IS_ERR(gauge))
+			chip->gauge = gauge;
+	}
+
+	if (!chip->gauge ||
+	    power_supply_get_property(chip->gauge,
+				      POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv) < 0 ||
+	    power_supply_get_property(chip->gauge,
+				      POWER_SUPPLY_PROP_CURRENT_NOW, &ua) < 0) {
+		dev_warn_once(chip->dev, "no fuel gauge to detect a full battery\n");
+		chip->full_count = 0;
+	} else if (chip->full) {
+		if (uv.intval < max_uv - RECHARGE_VOLTAGE_DROP_UV)
+			smb5_set_full(chip, false);
+	} else if (uv.intval > max_uv - FULL_VOLTAGE_MARGIN_UV &&
+		   abs(ua.intval) <= FULL_CURRENT_UA) {
+		if (++chip->full_count >= FULL_CHECK_COUNT)
+			smb5_set_full(chip, true);
+	} else {
+		chip->full_count = 0;
+	}
+
+	schedule_delayed_work(&chip->full_check_work,
+			      msecs_to_jiffies(FULL_CHECK_INTERVAL_MS));
+}
+
+static void smb5_put_gauge(void *data)
+{
+	struct smb5_chip *chip = data;
+
+	if (chip->gauge)
+		power_supply_put(chip->gauge);
+}
+
+static int smb5_init_external_gauge(struct smb5_chip *chip)
+{
+	int rc;
+
+	chip->external_gauge = device_property_present(chip->dev,
+						       "qcom,fuel-gauge");
+	if (!chip->external_gauge)
+		return 0;
+
+	/* It reads next to no current, which looks like the end of charge */
+	rc = regmap_write(chip->regmap, FG_BATT_SOC_EN_CTL, 0);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't disable the PMIC fuel gauge\n");
+
+	rc = devm_add_action_or_reset(chip->dev, smb5_put_gauge, chip);
+	if (rc < 0)
+		return rc;
+
+	return devm_delayed_work_autocancel(chip->dev, &chip->full_check_work,
+					    smb5_full_check_work);
 }
 
 static int smb5_get_iio_chan(struct smb5_chip *chip, struct iio_channel *chan,
@@ -734,6 +863,9 @@ static irqreturn_t smb5_handle_usb_plugin(int irq, void *data)
 
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
+	if (chip->external_gauge)
+		schedule_delayed_work(&chip->full_check_work,
+				      msecs_to_jiffies(1500));
 
 	return IRQ_HANDLED;
 }
@@ -1002,6 +1134,10 @@ static int smb5_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
+	rc = smb5_init_external_gauge(chip);
+	if (rc < 0)
+		return rc;
+
 	rc = smb5_init_irq(chip, &irq, "bat-ov", smb5_handle_batt_overvoltage);
 	if (rc < 0)
 		return rc;
@@ -1028,6 +1164,9 @@ static int smb5_probe(struct platform_device *pdev)
 	/* Initialise charger state */
 	chip->initialized = true;
 	schedule_delayed_work(&chip->status_change_work, 0);
+	if (chip->external_gauge)
+		schedule_delayed_work(&chip->full_check_work,
+				      msecs_to_jiffies(FULL_CHECK_INTERVAL_MS));
 
 	return 0;
 }
