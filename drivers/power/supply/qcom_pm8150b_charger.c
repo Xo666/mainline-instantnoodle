@@ -82,6 +82,10 @@
 #define CHARGE_RCHG_SOC_THRESHOLD_CFG_REG	0x7D
 #define CHARGE_RCHG_SOC_THRESHOLD_CFG_MASK	GENMASK(7, 0)
 
+#define FAST_CHARGE_SAFETY_TIMER_CFG		0xA2
+#define FAST_CHARGE_SAFETY_TIMER_MASK		GENMASK(1, 0)
+#define FAST_CHARGE_SAFETY_TIMER_768_MIN	2
+
 #define ICL_STATUS				0x107
 #define ICL_INPUT_CURRENT_LIMIT_MASK		GENMASK(7, 0)
 
@@ -958,6 +962,10 @@ static const struct smb5_register smb5_init_seq[] = {
 	{ .addr = CHARGE_RCHG_SOC_THRESHOLD_CFG_REG,
 	  .mask = CHARGE_RCHG_SOC_THRESHOLD_CFG_MASK,
 	  .val = 250 },
+	/* 384 minutes are too short for a full charge from a computer */
+	{ .addr = FAST_CHARGE_SAFETY_TIMER_CFG,
+	  .mask = FAST_CHARGE_SAFETY_TIMER_MASK,
+	  .val = FAST_CHARGE_SAFETY_TIMER_768_MIN },
 	/* Enable charging */
 	{ .addr = CHARGING_ENABLE_CMD,
 	  .mask = CHARGING_ENABLE_CMD_BIT,
