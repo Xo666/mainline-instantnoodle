@@ -264,6 +264,9 @@
 
 /* pmi8150b registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR		50000
+
+/* The input current sense output is 0.2 V/A, so 1 uV stands for 5 uA */
+#define USB_IN_I_UA_PER_UV		5
 /* clang-format on */
 
 /* BATTERY_CHARGER_STATUS_1, the SMB5 order differs from SMB2 */
@@ -644,8 +647,11 @@ static int smb5_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb5_get_current_limit(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		return smb5_get_iio_chan(chip, chip->usb_in_i_chan,
-					 &val->intval);
+		rc = smb5_get_iio_chan(chip, chip->usb_in_i_chan, &val->intval);
+		if (rc < 0)
+			return rc;
+		val->intval *= USB_IN_I_UA_PER_UV;
+		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return smb5_get_iio_chan(chip, chip->usb_in_v_chan,
 					 &val->intval);
