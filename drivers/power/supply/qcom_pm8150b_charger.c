@@ -256,8 +256,8 @@
 
 #define SDP_CURRENT_UA			500000
 #define CDP_CURRENT_UA			1500000
-#define DCP_CURRENT_UA			3300000
-#define CURRENT_MAX_UA			DCP_CURRENT_UA
+#define DCP_CURRENT_UA			2000000
+#define CURRENT_MAX_UA			3000000
 
 /* Fuel gauge of PM8150B, not relative to the charger base */
 #define FG_BATT_SOC_EN_CTL		0x4046
