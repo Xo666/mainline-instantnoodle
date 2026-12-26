@@ -952,12 +952,12 @@ static const struct smb5_register smb5_init_seq[] = {
 	/* Configure VBUS for software control */
 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
 	/*
-	 * Use VBAT to determine the recharge threshold when battery is full
-	 * rather than the state of charge.
+	 * Recharge at 98 % in units of 1/255. Only used if the recharge is
+	 * based on the state of charge, by default it is based on VBAT.
 	 */
 	{ .addr = CHARGE_RCHG_SOC_THRESHOLD_CFG_REG,
 	  .mask = CHARGE_RCHG_SOC_THRESHOLD_CFG_MASK,
-	  .val = 98 },
+	  .val = 250 },
 	/* Enable charging */
 	{ .addr = CHARGING_ENABLE_CMD,
 	  .mask = CHARGING_ENABLE_CMD_BIT,
