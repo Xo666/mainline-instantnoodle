@@ -17,6 +17,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
@@ -271,7 +272,20 @@
 #define FULL_VOLTAGE_MARGIN_UV		50000
 #define RECHARGE_VOLTAGE_DROP_UV	100000
 #define FULL_CHECK_COUNT		6
-#define FULL_CHECK_INTERVAL_MS		5000
+#define GAUGE_INTERVAL_MS		5000
+
+/* Stop charging after this many failed readings of the external fuel gauge */
+#define GAUGE_MAX_ERRORS		3
+
+/* Battery current limit unless the source supplies 3 A */
+#define SLOW_SOURCE_BATT_UA		2200000
+
+/* Lower the current of a cold battery above HIGH and until below LOW */
+#define COLD_BATT_HIGH_UV		4180000
+#define COLD_BATT_LOW_UV		4080000
+
+/* Go back to a milder temperature zone only after 2 C, in 0.1 C */
+#define TEMP_HYSTERESIS			20
 
 /* Attempts to get a charger type result before staying at SDP_CURRENT_UA */
 #define APSD_MAX_RETRIES		5
@@ -302,6 +316,41 @@ struct smb5_register {
 };
 
 /**
+ * struct smb5_temp_zone - charging limits for a range of battery temperatures
+ * @min_temp:		Lower end of the range in 0.1 C
+ * @max_uv:		Voltage limit, 0 for the limit of the battery
+ * @current_ua:		Battery current limit, 0 to stop charging
+ * @high_uv_current_ua:	The same for a battery voltage above COLD_BATT_HIGH_UV
+ * @health:		Reported health
+ */
+struct smb5_temp_zone {
+	int min_temp;
+	int max_uv;
+	int current_ua;
+	int high_uv_current_ua;
+	int health;
+};
+
+/*
+ * From the OnePlus 8 vendor device tree, for a USB PD source. The vendor
+ * software also lowers the input current from 35 C on while the display is on.
+ * The display state is not known here, so always use a lower current.
+ */
+static const struct smb5_temp_zone smb5_temp_zones[] = {
+	{ INT_MIN, 3980000, 0, 0, POWER_SUPPLY_HEALTH_COLD },
+	{ -20, 3980000, 300000, 300000, POWER_SUPPLY_HEALTH_COOL },
+	{ 0, 0, 1850000, 1100000, POWER_SUPPLY_HEALTH_COOL },
+	{ 50, 0, 2600000, 1850000, POWER_SUPPLY_HEALTH_GOOD },
+	{ 120, 0, 3000000, 3000000, POWER_SUPPLY_HEALTH_GOOD },
+	{ 350, 0, 2000000, 2000000, POWER_SUPPLY_HEALTH_GOOD },
+	{ 450, 4130000, 1100000, 1100000, POWER_SUPPLY_HEALTH_WARM },
+	{ 500, 4130000, 0, 0, POWER_SUPPLY_HEALTH_OVERHEAT },
+};
+
+#define TEMP_ZONE_NORMAL		4
+#define TEMP_ZONE_WARM			6
+
+/**
  * struct smb5_chip - smb5 chip structure
  * @dev:		Device reference for power_supply
  * @name:		The platform device name
@@ -311,11 +360,17 @@ struct smb5_register {
  * @status_change_work: Worker to handle plug/unplug events
  * @apsd_retries:	Charger detection retries since the last plug event
  * @initialized:	Probe is done, status_change_work may be scheduled
- * @external_gauge:	The battery current is measured by another fuel gauge
+ * @max_uv:		Current battery voltage limit
+ * @current_ua:		Current battery current limit, 0 if not set yet
+ * @external_gauge:	The battery is measured by another fuel gauge
  * @gauge:		External fuel gauge, NULL until it is available
- * @full_check_work:	Worker to end the charge with an external fuel gauge
+ * @gauge_work:		Worker to control the charge with an external fuel gauge
+ * @gauge_errors:	Consecutive failed readings of the fuel gauge
  * @full_count:		Consecutive checks that found the battery full
  * @full:		Charging was stopped because the battery is full
+ * @temp_zone:		Index of the battery temperature in smb5_temp_zones
+ * @temp_stop:		Charging was stopped because of the battery temperature
+ * @high_uv:		The battery voltage is high for a cold battery
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -333,11 +388,18 @@ struct smb5_chip {
 	unsigned int apsd_retries;
 	bool initialized;
 
+	int max_uv;
+	int current_ua;
+
 	bool external_gauge;
 	struct power_supply *gauge;
-	struct delayed_work full_check_work;
+	struct delayed_work gauge_work;
+	unsigned int gauge_errors;
 	unsigned int full_count;
 	bool full;
+	unsigned int temp_zone;
+	bool temp_stop;
+	bool high_uv;
 
 	int cable_irq;
 	bool wakeup_enabled;
@@ -603,22 +665,62 @@ static void smb5_status_change_work(struct work_struct *work)
 	power_supply_changed(chip->chg_psy);
 }
 
-static void smb5_set_full(struct smb5_chip *chip, bool full)
+/* The battery may be above a limit that was lowered for its temperature */
+static bool smb5_voltage_limit_lowered(struct smb5_chip *chip)
+{
+	return chip->batt_info &&
+	       chip->max_uv < chip->batt_info->voltage_max_design_uv;
+}
+
+static int smb5_set_float_voltage(struct smb5_chip *chip, int uv)
+{
+	unsigned int code;
+	int rc;
+
+	if (uv < FLOAT_VOLTAGE_MIN_UV || uv > FLOAT_VOLTAGE_MAX_UV)
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "unsupported battery voltage limit %d uV\n",
+				     uv);
+
+	/* Round down, the battery limit must never be exceeded */
+	code = (uv - FLOAT_VOLTAGE_MIN_UV) / FLOAT_VOLTAGE_STEP_UV;
+	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+				FLOAT_VOLTAGE_SETTING_MASK, code);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+
+	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &code);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc, "Couldn't read vbat max\n");
+
+	dev_info(chip->dev, "float voltage %u mV\n",
+		 (FLOAT_VOLTAGE_MIN_UV + code * FLOAT_VOLTAGE_STEP_UV) / 1000);
+
+	return 0;
+}
+
+static int smb5_enable_charging(struct smb5_chip *chip, bool enable)
 {
 	int rc;
 
+	rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+				CHARGING_ENABLE_CMD_BIT,
+				enable ? CHARGING_ENABLE_CMD_BIT : 0);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't %s charging rc=%d\n",
+			enable ? "start" : "stop", rc);
+
+	return rc;
+}
+
+static void smb5_set_full(struct smb5_chip *chip, bool full)
+{
 	chip->full_count = 0;
 	if (chip->full == full)
 		return;
 
-	rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
-				CHARGING_ENABLE_CMD_BIT,
-				full ? 0 : CHARGING_ENABLE_CMD_BIT);
-	if (rc < 0) {
-		dev_err(chip->dev, "Couldn't %s charging rc=%d\n",
-			full ? "stop" : "start", rc);
+	if (smb5_enable_charging(chip, !full && !chip->temp_stop) < 0)
 		return;
-	}
 
 	chip->full = full;
 	dev_info(chip->dev, "%s\n", full ? "battery full, charging stopped" :
@@ -626,18 +728,137 @@ static void smb5_set_full(struct smb5_chip *chip, bool full)
 	power_supply_changed(chip->chg_psy);
 }
 
+static void smb5_set_temp_stop(struct smb5_chip *chip, bool stop)
+{
+	if (chip->temp_stop == stop)
+		return;
+
+	if (smb5_enable_charging(chip, !stop && !chip->full) < 0)
+		return;
+
+	chip->full_count = 0;
+	chip->temp_stop = stop;
+	dev_info(chip->dev, "charging %s by battery temperature\n",
+		 stop ? "stopped" : "allowed again");
+	power_supply_changed(chip->chg_psy);
+}
+
+static void smb5_set_battery_limits(struct smb5_chip *chip, int max_uv,
+				    int current_ua)
+{
+	int rc;
+
+	if (chip->max_uv != max_uv && !smb5_set_float_voltage(chip, max_uv))
+		chip->max_uv = max_uv;
+
+	if (chip->current_ua == current_ua)
+		return;
+
+	rc = regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+			  current_ua / CURRENT_SCALE_FACTOR);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't set battery current rc=%d\n", rc);
+		return;
+	}
+
+	chip->current_ua = current_ua;
+	dev_info(chip->dev, "battery current limit %d mA\n", current_ua / 1000);
+}
+
+/* Follow a more extreme temperature at once, but go back with a hysteresis */
+static unsigned int smb5_find_temp_zone(unsigned int zone, int temp)
+{
+	while (zone > 0 && temp < smb5_temp_zones[zone].min_temp -
+	       (zone > TEMP_ZONE_NORMAL ? TEMP_HYSTERESIS : 0))
+		zone--;
+
+	while (zone < ARRAY_SIZE(smb5_temp_zones) - 1 &&
+	       temp >= smb5_temp_zones[zone + 1].min_temp +
+	       (zone < TEMP_ZONE_NORMAL ? TEMP_HYSTERESIS : 0))
+		zone++;
+
+	return zone;
+}
+
+static void smb5_update_temp_limits(struct smb5_chip *chip, int uv, int temp)
+{
+	int max_uv = chip->batt_info->voltage_max_design_uv;
+	const struct smb5_temp_zone *zone;
+	unsigned int index;
+	int current_ua;
+
+	index = smb5_find_temp_zone(chip->temp_zone, temp);
+	zone = &smb5_temp_zones[index];
+	if (index != chip->temp_zone) {
+		chip->temp_zone = index;
+		dev_info(chip->dev, "battery temperature %s%d.%d C\n",
+			 temp < 0 ? "-" : "", abs(temp) / 10, abs(temp) % 10);
+		power_supply_changed(chip->chg_psy);
+	}
+
+	if (uv > COLD_BATT_HIGH_UV)
+		chip->high_uv = true;
+	else if (uv < COLD_BATT_LOW_UV)
+		chip->high_uv = false;
+
+	current_ua = chip->high_uv ? zone->high_uv_current_ua : zone->current_ua;
+	if (smb5_get_typec_limit(chip) < CURRENT_MAX_UA)
+		current_ua = min(current_ua, SLOW_SOURCE_BATT_UA);
+
+	if (zone->max_uv)
+		max_uv = min(max_uv, zone->max_uv);
+
+	/* Lower the limits before charging is allowed again */
+	if (current_ua)
+		smb5_set_battery_limits(chip, max_uv, current_ua);
+	smb5_set_temp_stop(chip, !current_ua);
+}
+
+static int smb5_read_gauge(struct smb5_chip *chip, int *uv, int *ua, int *temp)
+{
+	union power_supply_propval val;
+	struct power_supply *gauge;
+	int rc;
+
+	if (!chip->gauge) {
+		gauge = power_supply_get_by_reference(dev_fwnode(chip->dev),
+						      "qcom,fuel-gauge");
+		if (IS_ERR_OR_NULL(gauge))
+			return -ENODEV;
+		chip->gauge = gauge;
+	}
+
+	rc = power_supply_get_property(chip->gauge,
+				       POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+	if (rc < 0)
+		return rc;
+	*uv = val.intval;
+
+	rc = power_supply_get_property(chip->gauge,
+				       POWER_SUPPLY_PROP_CURRENT_NOW, &val);
+	if (rc < 0)
+		return rc;
+	*ua = val.intval;
+
+	rc = power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_TEMP, &val);
+	if (rc < 0)
+		return rc;
+	*temp = val.intval;
+
+	return 0;
+}
+
 /*
  * The charger ends the charge on the current that the fuel gauge of the PMIC
  * measures. With an external fuel gauge that one is off, ask the other one.
+ * It also knows the battery temperature, which the charger does not check.
  */
-static void smb5_full_check_work(struct work_struct *work)
+static void smb5_gauge_work(struct work_struct *work)
 {
 	struct smb5_chip *chip = container_of(work, struct smb5_chip,
-					      full_check_work.work);
-	int max_uv = chip->batt_info->voltage_max_design_uv;
-	union power_supply_propval uv, ua;
-	struct power_supply *gauge;
-	int usb_online = 0;
+					      gauge_work.work);
+	int design_uv = chip->batt_info->voltage_max_design_uv;
+	int uv, ua, temp, usb_online = 0;
 
 	smb5_get_prop_usb_online(chip, &usb_online);
 	if (!usb_online) {
@@ -645,33 +866,35 @@ static void smb5_full_check_work(struct work_struct *work)
 		return;
 	}
 
-	if (!chip->gauge) {
-		gauge = power_supply_get_by_reference(dev_fwnode(chip->dev),
-						      "qcom,fuel-gauge");
-		if (!IS_ERR(gauge))
-			chip->gauge = gauge;
+	if (smb5_read_gauge(chip, &uv, &ua, &temp) < 0) {
+		chip->full_count = 0;
+		if (chip->gauge_errors < GAUGE_MAX_ERRORS)
+			chip->gauge_errors++;
+		if (chip->gauge_errors >= GAUGE_MAX_ERRORS) {
+			dev_err_once(chip->dev, "Couldn't read the fuel gauge\n");
+			smb5_set_temp_stop(chip, true);
+		}
+		goto out;
 	}
 
-	if (!chip->gauge ||
-	    power_supply_get_property(chip->gauge,
-				      POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv) < 0 ||
-	    power_supply_get_property(chip->gauge,
-				      POWER_SUPPLY_PROP_CURRENT_NOW, &ua) < 0) {
-		dev_warn_once(chip->dev, "no fuel gauge to detect a full battery\n");
-		chip->full_count = 0;
-	} else if (chip->full) {
-		if (uv.intval < max_uv - RECHARGE_VOLTAGE_DROP_UV)
+	chip->gauge_errors = 0;
+	smb5_update_temp_limits(chip, uv, temp);
+
+	if (chip->full) {
+		if (uv < chip->max_uv - RECHARGE_VOLTAGE_DROP_UV)
 			smb5_set_full(chip, false);
-	} else if (uv.intval > max_uv - FULL_VOLTAGE_MARGIN_UV &&
-		   abs(ua.intval) <= FULL_CURRENT_UA) {
+	} else if (!chip->temp_stop && !smb5_voltage_limit_lowered(chip) &&
+		   uv > design_uv - FULL_VOLTAGE_MARGIN_UV &&
+		   abs(ua) <= FULL_CURRENT_UA) {
 		if (++chip->full_count >= FULL_CHECK_COUNT)
 			smb5_set_full(chip, true);
 	} else {
 		chip->full_count = 0;
 	}
 
-	schedule_delayed_work(&chip->full_check_work,
-			      msecs_to_jiffies(FULL_CHECK_INTERVAL_MS));
+out:
+	schedule_delayed_work(&chip->gauge_work,
+			      msecs_to_jiffies(GAUGE_INTERVAL_MS));
 }
 
 static void smb5_put_gauge(void *data)
@@ -686,6 +909,7 @@ static int smb5_init_external_gauge(struct smb5_chip *chip)
 {
 	int rc;
 
+	chip->temp_zone = TEMP_ZONE_NORMAL;
 	chip->external_gauge = device_property_present(chip->dev,
 						       "qcom,fuel-gauge");
 	if (!chip->external_gauge)
@@ -701,8 +925,8 @@ static int smb5_init_external_gauge(struct smb5_chip *chip)
 	if (rc < 0)
 		return rc;
 
-	return devm_delayed_work_autocancel(chip->dev, &chip->full_check_work,
-					    smb5_full_check_work);
+	return devm_delayed_work_autocancel(chip->dev, &chip->gauge_work,
+					    smb5_gauge_work);
 }
 
 static int smb5_get_iio_chan(struct smb5_chip *chip, struct iio_channel *chan,
@@ -728,7 +952,7 @@ static int smb5_get_iio_chan(struct smb5_chip *chip, struct iio_channel *chan,
 
 static int smb5_get_prop_health(struct smb5_chip *chip, int *val)
 {
-	int rc;
+	int rc, usb_online = 0;
 	unsigned int stat;
 
 	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
@@ -738,8 +962,19 @@ static int smb5_get_prop_health(struct smb5_chip *chip, int *val)
 		return rc;
 	}
 
-	if (stat & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
+	if (stat & CHARGER_ERROR_STATUS_BAT_OV_BIT &&
+	    !smb5_voltage_limit_lowered(chip)) {
 		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+		return 0;
+	}
+
+	/* The fuel gauge is only checked while a cable is connected */
+	smb5_get_prop_usb_online(chip, &usb_online);
+	if (chip->external_gauge && usb_online) {
+		if (chip->gauge_errors >= GAUGE_MAX_ERRORS)
+			*val = POWER_SUPPLY_HEALTH_UNKNOWN;
+		else
+			*val = smb5_temp_zones[chip->temp_zone].health;
 		return 0;
 	}
 
@@ -845,7 +1080,8 @@ static irqreturn_t smb5_handle_batt_overvoltage(int irq, void *data)
 
 	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
 		/* The hardware stops charging automatically */
-		dev_err(chip->dev, "battery overvoltage detected\n");
+		if (!smb5_voltage_limit_lowered(chip))
+			dev_err(chip->dev, "battery overvoltage detected\n");
 		power_supply_changed(chip->chg_psy);
 	}
 
@@ -868,7 +1104,7 @@ static irqreturn_t smb5_handle_usb_plugin(int irq, void *data)
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
 	if (chip->external_gauge)
-		schedule_delayed_work(&chip->full_check_work,
+		schedule_delayed_work(&chip->gauge_work,
 				      msecs_to_jiffies(1500));
 
 	return IRQ_HANDLED;
@@ -1042,33 +1278,6 @@ static int smb5_init_irq(struct smb5_chip *chip, int *irq, const char *name,
 	return 0;
 }
 
-static int smb5_set_float_voltage(struct smb5_chip *chip, int uv)
-{
-	unsigned int code;
-	int rc;
-
-	if (uv < FLOAT_VOLTAGE_MIN_UV || uv > FLOAT_VOLTAGE_MAX_UV)
-		return dev_err_probe(chip->dev, -EINVAL,
-				     "unsupported battery voltage limit %d uV\n",
-				     uv);
-
-	/* Round down, the battery limit must never be exceeded */
-	code = (uv - FLOAT_VOLTAGE_MIN_UV) / FLOAT_VOLTAGE_STEP_UV;
-	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				FLOAT_VOLTAGE_SETTING_MASK, code);
-	if (rc < 0)
-		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
-
-	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &code);
-	if (rc < 0)
-		return dev_err_probe(chip->dev, rc, "Couldn't read vbat max\n");
-
-	dev_info(chip->dev, "float voltage %u mV\n",
-		 (FLOAT_VOLTAGE_MIN_UV + code * FLOAT_VOLTAGE_STEP_UV) / 1000);
-
-	return 0;
-}
-
 static int smb5_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -1142,6 +1351,8 @@ static int smb5_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
+	chip->max_uv = chip->batt_info->voltage_max_design_uv;
+
 	rc = smb5_init_external_gauge(chip);
 	if (rc < 0)
 		return rc;
@@ -1173,8 +1384,7 @@ static int smb5_probe(struct platform_device *pdev)
 	chip->initialized = true;
 	schedule_delayed_work(&chip->status_change_work, 0);
 	if (chip->external_gauge)
-		schedule_delayed_work(&chip->full_check_work,
-				      msecs_to_jiffies(FULL_CHECK_INTERVAL_MS));
+		schedule_delayed_work(&chip->gauge_work, 0);
 
 	return 0;
 }
@@ -1185,11 +1395,43 @@ static const struct of_device_id smb5_match_id_table[] = {
 };
 MODULE_DEVICE_TABLE(of, smb5_match_id_table);
 
+static int smb5_suspend(struct device *dev)
+{
+	const struct smb5_temp_zone *zone = &smb5_temp_zones[TEMP_ZONE_WARM];
+	struct smb5_chip *chip = dev_get_drvdata(dev);
+	int current_ua = zone->current_ua;
+
+	if (!chip->external_gauge)
+		return 0;
+
+	cancel_delayed_work_sync(&chip->gauge_work);
+
+	/* Nothing checks the temperature now, use limits that suit up to 50 C */
+	if (chip->current_ua)
+		current_ua = min(current_ua, chip->current_ua);
+	smb5_set_battery_limits(chip, min(zone->max_uv, chip->max_uv), current_ua);
+
+	return 0;
+}
+
+static int smb5_resume(struct device *dev)
+{
+	struct smb5_chip *chip = dev_get_drvdata(dev);
+
+	if (chip->external_gauge)
+		schedule_delayed_work(&chip->gauge_work, 0);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb5_pm_ops, smb5_suspend, smb5_resume);
+
 static struct platform_driver qcom_spmi_smb5 = {
 	.probe = smb5_probe,
 	.driver = {
 		.name = "qcom-pm8150b-charger",
 		.of_match_table = smb5_match_id_table,
+		.pm = pm_sleep_ptr(&smb5_pm_ops),
 		},
 };
 
