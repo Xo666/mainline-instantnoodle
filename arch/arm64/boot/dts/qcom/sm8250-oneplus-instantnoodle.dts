@@ -144,6 +144,16 @@
 
 
 	reserved-memory {
+		/* rmtfs hands this window's address to the modem over QMI */
+		rmtfs_mem: rmtfs-region {
+			compatible = "qcom,rmtfs-mem";
+			alloc-ranges = <0x0 0xc0000000 0x0 0x40000000>;
+			size = <0x0 0x200000>;
+			no-map;
+
+			qcom,client-id = <1>;
+		};
+
 		mpss_efs_mem: memory@80600000 {
 			reg = <0x0 0x80600000 0x0 0x100000>;
 			no-map;
@@ -1622,9 +1632,34 @@
 	};
 };
 
+/*
+ * The SDX55M's writes pass apps_smmu, so an MSI never reaches the DWC's own
+ * receiver. Send them to the GIC, as stock does: SPIs 832-863 (INTID
+ * 864-895) through the alias frame at 0x17a10000. Nothing on the CPU side
+ * may read that frame: it powered off a Galaxy S20 FE (omamobile's r8q).
+ */
+&intc {
+	msi-controller;
+	#msi-cells = <0>;
+	mbi-ranges = <864 32>;
+	mbi-alias = <0x0 0x17a10000>;
+};
+
+/* The PCIe GDSCs vote for CX through GCC; stock runs it at the top corner */
+&gcc {
+	power-domains = <&rpmhpd RPMHPD_CX>;
+};
+
 &pcie2 {
 	vdda-supply = <&vreg_l9a_1p2>;
 	vddpe-3v3-supply = <&vreg_l11c_3p3>;
+
+	/* The modem leaves its SBL only while AP2MDM_STATUS is high */
+	pinctrl-0 = <&pcie2_default_state &mdm2ap_default &ap2mdm_default>;
+
+	msi-parent = <&intc>;
+	required-opps = <&rpmhpd_opp_turbo_l1>;
+	max-link-speed = <1>;
 	status = "okay";
 };
 
@@ -1898,6 +1933,32 @@
 
 &tlmm {
 	gpio-reserved-ranges = <28 4>, <40 4>;
+
+	mdm2ap_default: mdm2ap-default-state {
+		pins = "gpio1", "gpio3";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	/* Status high: the host is alive. Error line low: it has not crashed */
+	ap2mdm_default: ap2mdm-default-state {
+		status-pins {
+			pins = "gpio56";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-disable;
+			output-high;
+		};
+
+		errfatal-pins {
+			pins = "gpio57";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-disable;
+			output-low;
+		};
+	};
 
 	bt_en_state: bt-default-state {
 		pins = "gpio21";
