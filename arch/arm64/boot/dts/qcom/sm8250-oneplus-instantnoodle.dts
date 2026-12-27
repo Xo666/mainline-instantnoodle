@@ -1658,7 +1658,7 @@
 	pinctrl-0 = <&pcie2_default_state &mdm2ap_default &ap2mdm_default>;
 
 	msi-parent = <&intc>;
-	required-opps = <&rpmhpd_opp_turbo_l1>;
+	required-opps = <&rpmhpd_opp_low_svs>;
 	max-link-speed = <1>;
 	status = "okay";
 };
