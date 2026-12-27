@@ -1494,10 +1494,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	int err;
 
 	/*
-	 * Samsung r8q's external flashless SDX55M exposes Qualcomm's 17cb:010c
-	 * subsystem ID matched by foxconn-sdx55, but requires AP BHI/Sahara boot.
+	 * The external flashless SDX55M of the Samsung r8q and the OnePlus 8
+	 * exposes Qualcomm's 17cb:010c subsystem ID matched by foxconn-sdx55,
+	 * but requires AP BHI/Sahara boot.
 	 */
-	if (of_machine_is_compatible("samsung,r8q") &&
+	if ((of_machine_is_compatible("samsung,r8q") ||
+	     of_machine_is_compatible("oneplus,instantnoodle")) &&
 	    pdev->vendor == PCI_VENDOR_ID_QCOM && pdev->device == 0x0306)
 		info = &mhi_samsung_r8q_sdx55_info;
 
@@ -1533,7 +1535,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	mhi_cntrl->no_m2 = info->no_m2;
 	mhi_cntrl->sbl_quirks = info->sbl_quirks;
-	if (of_machine_is_compatible("samsung,r8q"))
+	if (info == &mhi_samsung_r8q_sdx55_info)
 		mhi_cntrl->sfr_len = 256;
 	mhi_cntrl->read_reg = mhi_pci_read_reg;
 	mhi_cntrl->write_reg = mhi_pci_write_reg;
