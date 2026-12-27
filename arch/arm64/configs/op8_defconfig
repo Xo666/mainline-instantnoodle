@@ -2578,7 +2578,7 @@ CONFIG_VETH=m
 # CONFIG_NLMON is not set
 # CONFIG_NETKIT is not set
 # CONFIG_NET_VRF is not set
-# CONFIG_MHI_NET is not set
+CONFIG_MHI_NET=m
 # CONFIG_ARCNET is not set
 
 #
@@ -2605,7 +2605,9 @@ CONFIG_VETH=m
 # CONFIG_NET_DSA_VITESSE_VSC73XX_PLATFORM is not set
 # end of Distributed Switch Architecture drivers
 
-# CONFIG_ETHERNET is not set
+CONFIG_ETHERNET=y
+CONFIG_NET_VENDOR_QUALCOMM=y
+CONFIG_RMNET=m
 # CONFIG_FDDI is not set
 # CONFIG_HIPPI is not set
 CONFIG_QCOM_IPA=m
@@ -2849,7 +2851,8 @@ CONFIG_WLAN_VENDOR_SILABS=y
 #
 # Wireless WAN
 #
-# CONFIG_WWAN is not set
+CONFIG_WWAN=m
+CONFIG_MHI_WWAN_CTRL=m
 # end of Wireless WAN
 
 # CONFIG_VMXNET3 is not set
