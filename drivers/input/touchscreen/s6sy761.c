@@ -500,10 +500,23 @@ static int s6sy761_suspend(struct device *dev)
 static int s6sy761_resume(struct device *dev)
 {
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+	int ret;
+
+	/*
+	 * The interrupt is low while the chip has no power, and its handler
+	 * would take the boot event that s6sy761_power_on() looks for.
+	 */
+	ret = s6sy761_power_on(sdata);
+
+	/* The chip starts with sensing off, as before the device is opened */
+	mutex_lock(&sdata->input->mutex);
+	if (!ret && input_device_enabled(sdata->input))
+		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+	mutex_unlock(&sdata->input->mutex);
 
 	enable_irq(sdata->client->irq);
 
-	return s6sy761_power_on(sdata);
+	return ret;
 }
 
 static const struct dev_pm_ops s6sy761_pm_ops = {
