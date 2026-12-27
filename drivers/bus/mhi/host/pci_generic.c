@@ -565,6 +565,28 @@ static const struct mhi_pci_dev_info mhi_samsung_r8q_sdx55_info = {
 	.poll_events = true,
 };
 
+/*
+ * The same modem in the OnePlus 8. Its MSIs arrive, so nothing polls, and its
+ * M3 works once the link is powered off with it: in D3hot the modem's PME
+ * does not reach the host and the modem gives up its link, in D3cold it
+ * pulls WAKE#.
+ */
+static const struct mhi_pci_dev_info mhi_oneplus_sdx55_info = {
+	.name = "qcom-sdx55m",
+	.fw = "qcom/sdx55m/sbl1.mbn",
+	.edl = "qcom/sdx55m/edl.mbn",
+	.edl_trigger = true,
+	.config = &mhi_samsung_r8q_sdx55_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 29,
+	.mru_default = 32768,
+	.sideband_wake = false,
+	.no_m2 = true,
+	.no_aspm = true,
+	.sbl_quirks = true,
+	.async_recovery = true,
+};
+
 
 static const struct mhi_channel_config mhi_quectel_em1xx_channels[] = {
 	MHI_CHANNEL_CONFIG_UL(0, "NMEA", 32, 0),
@@ -1498,10 +1520,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * exposes Qualcomm's 17cb:010c subsystem ID matched by foxconn-sdx55,
 	 * but requires AP BHI/Sahara boot.
 	 */
-	if ((of_machine_is_compatible("samsung,r8q") ||
-	     of_machine_is_compatible("oneplus,instantnoodle")) &&
-	    pdev->vendor == PCI_VENDOR_ID_QCOM && pdev->device == 0x0306)
-		info = &mhi_samsung_r8q_sdx55_info;
+	if (pdev->vendor == PCI_VENDOR_ID_QCOM && pdev->device == 0x0306) {
+		if (of_machine_is_compatible("samsung,r8q"))
+			info = &mhi_samsung_r8q_sdx55_info;
+		else if (of_machine_is_compatible("oneplus,instantnoodle"))
+			info = &mhi_oneplus_sdx55_info;
+	}
 
 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
 
@@ -1535,7 +1559,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	mhi_cntrl->no_m2 = info->no_m2;
 	mhi_cntrl->sbl_quirks = info->sbl_quirks;
-	if (info == &mhi_samsung_r8q_sdx55_info)
+	if (info == &mhi_samsung_r8q_sdx55_info || info == &mhi_oneplus_sdx55_info)
 		mhi_cntrl->sfr_len = 256;
 	mhi_cntrl->read_reg = mhi_pci_read_reg;
 	mhi_cntrl->write_reg = mhi_pci_write_reg;
