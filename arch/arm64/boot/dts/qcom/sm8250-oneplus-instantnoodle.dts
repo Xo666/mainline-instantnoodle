@@ -14,6 +14,7 @@
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
 #include <dt-bindings/usb/pd.h>
 #include "sm8250.dtsi"
 #include "pm8150.dtsi"
@@ -152,6 +153,14 @@
 			no-map;
 
 			qcom,client-id = <1>;
+		};
+
+		/* The DSP and the modem exchange a call's voice packets here */
+		voice_mailbox_mem: voice-mailbox-region {
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			alignment = <0x0 0x20000>;
+			size = <0x0 0x20000>;
+			no-map;
 		};
 
 		mpss_efs_mem: memory@80600000 {
@@ -779,6 +788,13 @@
 		link-name = "MultiMedia3";
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+		};
+	};
+
+	voicemmode1-dai-link {
+		link-name = "VoiceMMode1";
+		cpu {
+			sound-dai = <&q6voicedai VOICEMMODE1>;
 		};
 	};
 
@@ -1917,6 +1933,24 @@
 
 &pon_pwrkey {
 	status = "okay";
+};
+
+&q6cvp {
+	status = "okay";
+};
+
+&q6cvs {
+	status = "okay";
+};
+
+&q6mvm {
+	status = "okay";
+
+	mailbox {
+		compatible = "qcom,q6voice-mailbox";
+		iommus = <&apps_smmu 0x1801 0x0>;
+		memory-region = <&voice_mailbox_mem>;
+	};
 };
 
 &qupv3_id_0 {
