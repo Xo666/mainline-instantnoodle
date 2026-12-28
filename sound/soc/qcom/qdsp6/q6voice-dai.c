@@ -24,7 +24,11 @@ static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
 	return Q6VOICE_PATH_COUNT;
 }
 
-static int q6voice_dai_startup(struct snd_pcm_substream *substream,
+/*
+ * The ports behind the mixers are up by now. The DSP hears nothing from a
+ * microphone whose port starts after the voice processing.
+ */
+static int q6voice_dai_prepare(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
 {
 	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
@@ -53,7 +57,7 @@ static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
 }
 
 static struct snd_soc_dai_ops q6voice_dai_ops = {
-	.startup = q6voice_dai_startup,
+	.prepare = q6voice_dai_prepare,
 	.shutdown = q6voice_dai_shutdown,
 };
 

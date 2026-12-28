@@ -143,10 +143,9 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
 		}
 	}
 
-	if (p->runtime->started & BIT(capture)) {
-		ret = -EALREADY;
+	/* Prepared once more */
+	if (p->runtime->started & BIT(capture))
 		goto out;
-	}
 
 	p->runtime->started |= BIT(capture);
 
