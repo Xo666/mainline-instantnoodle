@@ -294,6 +294,8 @@ struct qcom_pcie {
 	int global_irq;
 	int wake_irq;
 	int wake_armed;			/* cleared by whoever turns wake_irq off */
+	bool wake_system;		/* wake_irq may end a system suspend */
+	bool slept;			/* link_off was the system suspend's work */
 	bool enumerated;
 	unsigned int wake_count;
 };
@@ -1915,9 +1917,14 @@ static int qcom_pcie_runtime_suspend(struct device *dev)
 	 */
 	pci_bus_set_current_state(pci->pp.bridge->bus, PCI_D3cold);
 
-	/* Level triggered: a WAKE# that is low by now is not lost */
-	xchg(&pcie->wake_armed, 1);
-	enable_irq(pcie->wake_irq);
+	/*
+	 * Level triggered: a WAKE# that is low by now is not lost. In a system
+	 * suspend the interrupt core has turned it on, as a wakeup interrupt.
+	 */
+	if (!pcie->slept) {
+		xchg(&pcie->wake_armed, 1);
+		enable_irq(pcie->wake_irq);
+	}
 	dev_dbg(dev, "link off\n");
 
 	return 0;
@@ -2027,6 +2034,7 @@ static void qcom_pcie_init_wake(struct qcom_pcie *pcie)
 	}
 
 	pcie->wake_irq = irq;
+	device_init_wakeup(dev, true);
 }
 
 static int qcom_pcie_probe(struct platform_device *pdev)
@@ -2247,14 +2255,59 @@ err_pm_runtime_put:
 	return ret;
 }
 
+static int qcom_pcie_suspend(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (pcie && pcie->wake_irq && device_may_wakeup(dev))
+		pcie->wake_system = !enable_irq_wake(pcie->wake_irq);
+
+	return 0;
+}
+
+static int qcom_pcie_resume(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (pcie && pcie->wake_system) {
+		disable_irq_wake(pcie->wake_irq);
+		pcie->wake_system = false;
+	}
+
+	return 0;
+}
+
+static int qcom_pcie_check_asleep(struct pci_dev *pdev, void *data)
+{
+	bool *asleep = data;
+
+	if (pdev->current_state < PCI_D3hot)
+		*asleep = false;
+
+	return !*asleep;
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
+	bool asleep = true;
 	int ret = 0;
 
 	pcie = dev_get_drvdata(dev);
 	if (!pcie || pcie->link_off)
 		return 0;
+
+	/*
+	 * Devices that wake the host with WAKE# don't need the link: power it
+	 * off as at runtime, if the PCI core has saved and stopped them all.
+	 */
+	if (pcie->wake_irq) {
+		pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_check_asleep, &asleep);
+		if (asleep) {
+			pcie->slept = true;
+			return qcom_pcie_runtime_suspend(dev);
+		}
+	}
 
 	/*
 	 * Set minimum bandwidth required to keep data path functional during
@@ -2313,6 +2366,11 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	int ret;
 
 	pcie = dev_get_drvdata(dev);
+	if (pcie && pcie->slept) {
+		ret = qcom_pcie_runtime_resume(dev);
+		pcie->slept = false;
+		return ret;
+	}
 	if (!pcie || pcie->link_off)
 		return 0;
 
@@ -2381,6 +2439,7 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend, qcom_pcie_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 	RUNTIME_PM_OPS(qcom_pcie_runtime_suspend, qcom_pcie_runtime_resume, NULL)
 };
