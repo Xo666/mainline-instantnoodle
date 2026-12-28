@@ -1886,8 +1886,23 @@ err_recovery:
 
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
+	unsigned long end = jiffies + msecs_to_jiffies(500);
+	int err;
+
 	pm_runtime_disable(dev);
-	return mhi_pci_runtime_suspend(dev);
+
+	/* A message on its way takes milliseconds: no reason not to suspend */
+	do {
+		err = mhi_pci_runtime_suspend(dev);
+		if (!err)
+			return 0;
+		msleep(20);
+	} while (time_before(jiffies, end));
+
+	/* No resume follows a failed suspend */
+	pm_runtime_enable(dev);
+
+	return err;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)
