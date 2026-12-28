@@ -11,6 +11,7 @@
 #include "q6cvp.h"
 #include "q6cvs.h"
 #include "q6mvm.h"
+#include "q6voice-mailbox.h"
 #include "q6voice-common.h"
 
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS		0x00010F71
@@ -74,11 +75,19 @@ static int q6voice_path_start(struct q6voice_path *p)
 
 	dev_dbg(dev, "start path %d\n", p->type);
 
+	ret = q6voice_mailbox_get();
+	if (ret) {
+		dev_err(dev, "no modem to talk to: %d\n", ret);
+		return ret;
+	}
+
 	mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
 	if (!mvm) {
 		mvm = q6mvm_session_create(p->type);
-		if (IS_ERR(mvm))
-			return PTR_ERR(mvm);
+		if (IS_ERR(mvm)) {
+			ret = PTR_ERR(mvm);
+			goto mailbox_err;
+		}
 		p->runtime->sessions[Q6VOICE_SERVICE_MVM] = mvm;
 	}
 
@@ -95,8 +104,10 @@ static int q6voice_path_start(struct q6voice_path *p)
 					     q6afe_get_port_id(p->rx_port),
 					     p->tx_topo, p->rx_topo);
 
-		if (IS_ERR(cvp))
-			return PTR_ERR(cvp);
+		if (IS_ERR(cvp)) {
+			ret = PTR_ERR(cvp);
+			goto mailbox_err;
+		}
 		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	}
 
@@ -126,6 +137,8 @@ attach_err:
 	q6mvm_attach(mvm, cvp, false);
 cvp_err:
 	q6cvp_enable(cvp, false);
+mailbox_err:
+	q6voice_mailbox_put();
 	return ret;
 }
 
@@ -186,6 +199,8 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	ret = q6cvp_enable(cvp, false);
 	if (ret)
 		dev_err(dev, "failed to disable cvp: %d\n", ret);
+
+	q6voice_mailbox_put();
 }
 
 static void q6voice_path_destroy(struct q6voice_path *p)

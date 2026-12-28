@@ -162,6 +162,7 @@ config SND_SOC_QDSP6_Q6VOICE_DAI
 config SND_SOC_QDSP6_Q6VOICE
 	tristate "QDSP6 Q6Voice audio driver"
 	depends on SND_SOC_QDSP6
+	depends on PCI
 	select SND_SOC_QDSP6_Q6VOICE_DAI
 
 config SND_SOC_MSM8996

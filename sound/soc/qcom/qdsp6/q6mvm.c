@@ -2,6 +2,7 @@
 // Copyright (c) 2012-2017, The Linux Foundation. All rights reserved.
 // Copyright (c) 2020, Stephan Gerhold
 
+#include <linux/completion.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -45,6 +46,28 @@ struct vss_imvm_cmd_attach_vocproc_cmd {
 
 #define VSS_IMVM_CMD_START_VOICE			0x00011190
 #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
+
+#define VSS_IPKTEXG_CMD_SET_MAILBOX_MEMORY_CONFIG	0x0001333B
+
+/*
+ * With the modem in a chip of its own, the DSP and the modem exchange voice
+ * packets through memory that both of them reach. Belongs to no session.
+ */
+struct vss_ipktexg_cmd_set_mailbox_memory_config {
+	struct apr_hdr hdr;
+
+	u64 adsp_addr;
+	u64 pcie_addr;
+	u32 size;
+} __packed;
+
+/* Not a session's port, those are numbered from zero */
+#define Q6MVM_MAILBOX_PORT				0x0103
+#define Q6MVM_MAILBOX_TIMEOUT_MS			500
+
+static struct apr_device *q6mvm_adev;
+static DECLARE_COMPLETION(q6mvm_mailbox_done);
+static u32 q6mvm_mailbox_status;
 
 static inline const char *q6mvm_session_name(enum q6voice_path_type path)
 {
@@ -136,6 +159,57 @@ int q6mvm_start(struct q6voice_session *mvm, bool state)
 }
 EXPORT_SYMBOL_GPL(q6mvm_start);
 
+int q6mvm_set_mailbox(u64 adsp_addr, u64 pcie_addr, u32 size)
+{
+	struct vss_ipktexg_cmd_set_mailbox_memory_config cmd = {};
+	int ret;
+
+	if (!q6mvm_adev)
+		return -ENODEV;
+
+	cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.src_port = Q6MVM_MAILBOX_PORT;
+	cmd.hdr.opcode = VSS_IPKTEXG_CMD_SET_MAILBOX_MEMORY_CONFIG;
+	cmd.adsp_addr = adsp_addr;
+	cmd.pcie_addr = pcie_addr;
+	cmd.size = size;
+
+	reinit_completion(&q6mvm_mailbox_done);
+	ret = apr_send_pkt(q6mvm_adev, (struct apr_pkt *)&cmd);
+	if (ret < 0)
+		return ret;
+
+	if (!wait_for_completion_timeout(&q6mvm_mailbox_done,
+					 msecs_to_jiffies(Q6MVM_MAILBOX_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+
+	if (q6mvm_mailbox_status) {
+		dev_err(&q6mvm_adev->dev, "mailbox refused: %#x\n",
+			q6mvm_mailbox_status);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6mvm_set_mailbox);
+
+static int q6mvm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+{
+	struct aprv2_ibasic_rsp_result_t *result = data->payload;
+
+	if (data->hdr.dest_port != Q6MVM_MAILBOX_PORT)
+		return q6voice_common_callback(adev, data);
+
+	if (data->hdr.opcode == APR_BASIC_RSP_RESULT) {
+		q6mvm_mailbox_status = result->status;
+		complete(&q6mvm_mailbox_done);
+	}
+
+	return 0;
+}
+
 static int q6mvm_probe(struct apr_device *adev)
 {
 	int ret;
@@ -144,12 +218,15 @@ static int q6mvm_probe(struct apr_device *adev)
 	if (ret)
 		return ret;
 
+	q6mvm_adev = adev;
+
 	return of_platform_populate(adev->dev.of_node, NULL, NULL, &adev->dev);
 }
 
 static void q6mvm_remove(struct apr_device *adev)
 {
 	of_platform_depopulate(&adev->dev);
+	q6mvm_adev = NULL;
 	q6voice_common_remove(adev);
 }
 
@@ -162,7 +239,7 @@ MODULE_DEVICE_TABLE(of, q6mvm_device_id);
 static struct apr_driver qcom_q6mvm_driver = {
 	.probe = q6mvm_probe,
 	.remove = q6mvm_remove,
-	.callback = q6voice_common_callback,
+	.callback = q6mvm_callback,
 	.driver = {
 		.name = "qcom-q6mvm",
 		.of_match_table = of_match_ptr(q6mvm_device_id),
