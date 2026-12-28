@@ -52,8 +52,8 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	struct q6voice_session *cvp;
 
 	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
-	if (cvp == NULL)
-		return NULL;
+	if (IS_ERR(cvp))
+		return cvp;
 
 	q6cvp_send_channel_info(cvp, false);
 	q6cvp_send_channel_info(cvp, true);
