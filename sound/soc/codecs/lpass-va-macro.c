@@ -594,6 +594,10 @@ static int va_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
 	u32 enable = ucontrol->value.integer.value[0];
 	struct va_macro *va = snd_soc_component_get_drvdata(component);
 
+	/* Counting the same decimator twice gives a wrong number of channels */
+	if (!!enable == test_bit(dec_id, &va->active_ch_mask[dai_id]))
+		return 0;
+
 	if (enable) {
 		set_bit(dec_id, &va->active_ch_mask[dai_id]);
 		va->active_ch_cnt[dai_id]++;
