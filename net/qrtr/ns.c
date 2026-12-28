@@ -67,6 +67,7 @@ struct qrtr_server {
 struct qrtr_node {
 	unsigned int id;
 	struct xarray servers;
+	bool peer_told;		/* knows the servers of its forward peer */
 };
 
 static struct qrtr_node *node_get(unsigned int node_id)
@@ -192,6 +193,79 @@ static void lookup_notify(struct sockaddr_qrtr *to, struct qrtr_server *srv,
 		pr_err("failed to send lookup notification\n");
 }
 
+/* Whose servers a node hears of besides the host's own, 0 for none */
+static unsigned int announce_peer(unsigned int nid)
+{
+	/* The modem's router needs the way to the DSP too, and before the modem */
+	return nid == QRTR_NODE_EXT_ROUTER ? QRTR_NODE_ADSP : qrtr_forward_peer(nid);
+}
+
+static const unsigned int announce_nodes[] = {
+	QRTR_NODE_EXT_ROUTER, QRTR_NODE_EXT_MODEM, QRTR_NODE_ADSP,
+};
+
+static void announce_to(unsigned int nid, struct qrtr_server *srv, bool new)
+{
+	struct sockaddr_qrtr sq = {
+		.sq_family = AF_QIPCRTR,
+		.sq_node = nid,
+		.sq_port = QRTR_PORT_CTRL,
+	};
+
+	if (new)
+		service_announce_new(&sq, srv);
+	else
+		service_announce_del(&sq, srv);
+}
+
+/*
+ * A modem says hello as the router on its end of the link, and its other nodes
+ * only show up with their servers: each is told once it is there.
+ */
+static void announce_peer_servers(unsigned int nid)
+{
+	struct qrtr_node *node, *peer_node;
+	struct qrtr_server *srv;
+	unsigned long index;
+
+	if (!announce_peer(nid))
+		return;
+
+	node = xa_load(&nodes, nid);
+	peer_node = xa_load(&nodes, announce_peer(nid));
+	if (!node || !peer_node || node->peer_told)
+		return;
+
+	node->peer_told = true;
+	xa_for_each(&peer_node->servers, index, srv)
+		announce_to(nid, srv, true);
+}
+
+/* A server of a remote node came or went */
+static void forward_server(struct qrtr_server *srv, bool new)
+{
+	struct qrtr_node *node;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(announce_nodes); i++) {
+		if (announce_peer(announce_nodes[i]) != srv->node)
+			continue;
+
+		node = xa_load(&nodes, announce_nodes[i]);
+		if (!node)
+			continue;
+
+		/* The first time a node hears of all of them, this one included */
+		if (node->peer_told)
+			announce_to(node->id, srv, new);
+		else if (new)
+			announce_peer_servers(node->id);
+	}
+
+	if (new)
+		announce_peer_servers(srv->node);
+}
+
 static int announce_servers(struct sockaddr_qrtr *sq)
 {
 	struct qrtr_server *srv;
@@ -279,6 +353,8 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
 	/* Broadcast the removal of local servers */
 	if (srv->node == qrtr_ns.local_node && bcast)
 		service_announce_del(&qrtr_ns.bcast_sq, srv);
+	else if (bcast)
+		forward_server(srv, false);
 
 	/* Announce the service's disappearance to observers */
 	list_for_each(li, &qrtr_ns.lookups) {
@@ -322,13 +398,24 @@ static int say_hello(struct sockaddr_qrtr *dest)
 /* Announce the list of servers registered on the local node */
 static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
 {
+	struct qrtr_node *node;
 	int ret;
 
 	ret = say_hello(sq);
 	if (ret < 0)
 		return ret;
 
-	return announce_servers(sq);
+	ret = announce_servers(sq);
+	if (ret < 0)
+		return ret;
+
+	node = node_get(sq->sq_node);
+	if (node) {
+		node->peer_told = false;
+		announce_peer_servers(node->id);
+	}
+
+	return 0;
 }
 
 static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
@@ -349,6 +436,8 @@ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
 	node = node_get(from->sq_node);
 	if (!node)
 		return 0;
+
+	node->peer_told = false;
 
 	/* Advertise removal of this client to all servers of remote node */
 	xa_for_each(&node->servers, index, srv)
@@ -479,6 +568,8 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
 			pr_err("failed to announce new service\n");
 			return ret;
 		}
+	} else {
+		forward_server(srv, true);
 	}
 
 	/* Notify any potential lookups about the new server */
