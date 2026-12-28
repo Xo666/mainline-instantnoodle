@@ -425,6 +425,76 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
 	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
 }
 
+/* Packets from one remote node to another; the senders can't sleep */
+static struct sk_buff_head qrtr_fwd_queue;
+
+static void qrtr_forward_skb(struct sk_buff *skb)
+{
+	struct qrtr_cb cb = *(struct qrtr_cb *)skb->cb;
+	struct qrtr_hdr_v1 *hdr;
+	struct qrtr_node *node;
+	size_t len = skb->len;
+	int rc;
+
+	/* Addressed to a service by its name: whole, as it came */
+	if (cb.type == QRTR_TYPE_DATA_NAME) {
+		node = qrtr_node_lookup(qrtr_forward_peer(cb.src_node));
+		if (!node) {
+			kfree_skb(skb);
+			goto out;
+		}
+		goto xmit;
+	}
+
+	node = qrtr_node_lookup(cb.dst_node);
+	if (!node || skb_cow_head(skb, sizeof(*hdr))) {
+		kfree_skb(skb);
+		goto out;
+	}
+
+	/*
+	 * Everything stays as the sender set it, confirm_rx included: the
+	 * receiver's resume-tx goes back the same way.
+	 */
+	hdr = skb_push(skb, sizeof(*hdr));
+	hdr->version = cpu_to_le32(QRTR_PROTO_VER_1);
+	hdr->type = cpu_to_le32(cb.type);
+	hdr->src_node_id = cpu_to_le32(cb.src_node);
+	hdr->src_port_id = cpu_to_le32(cb.src_port);
+	hdr->confirm_rx = cpu_to_le32(cb.confirm_rx);
+	hdr->size = cpu_to_le32(len);
+	hdr->dst_node_id = cpu_to_le32(cb.dst_node);
+	hdr->dst_port_id = cpu_to_le32(cb.dst_port);
+
+	if (skb_put_padto(skb, ALIGN(len, 4) + sizeof(*hdr)))
+		goto out;
+
+xmit:
+	mutex_lock(&node->ep_lock);
+	if (node->ep) {
+		rc = node->ep->xmit(node->ep, skb);
+	} else {
+		rc = -ENODEV;
+		kfree_skb(skb);
+	}
+	mutex_unlock(&node->ep_lock);
+	pr_debug("%u:%u to %u:%u type %u, %zu bytes: %d\n",
+		 cb.src_node, cb.src_port, cb.dst_node, cb.dst_port, cb.type,
+		 len, rc);
+out:
+	qrtr_node_release(node);
+}
+
+static void qrtr_fwd_worker(struct work_struct *work)
+{
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&qrtr_fwd_queue)))
+		qrtr_forward_skb(skb);
+}
+
+static DECLARE_WORK(qrtr_fwd_work, qrtr_fwd_worker);
+
 /**
  * qrtr_endpoint_post() - post incoming data
  * @ep: endpoint handle
@@ -509,6 +579,19 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	    size < sizeof(struct qrtr_ctrl_pkt))
 		goto err;
 
+	/*
+	 * The first message of a connection carries the service and instance
+	 * where the node and port would be. Nothing on the host is reached that
+	 * way, but the modem's voice service finds the audio DSP's like this.
+	 */
+	if (cb->type == QRTR_TYPE_DATA_NAME && cb->dst_port != QRTR_PORT_CTRL &&
+	    qrtr_forward_peer(cb->src_node)) {
+		skb_put_data(skb, data, len);
+		skb_queue_tail(&qrtr_fwd_queue, skb);
+		schedule_work(&qrtr_fwd_work);
+		return 0;
+	}
+
 	if (cb->dst_port != QRTR_PORT_CTRL && cb->type != QRTR_TYPE_DATA &&
 	    cb->type != QRTR_TYPE_RESUME_TX)
 		goto err;
@@ -516,6 +599,14 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	skb_put_data(skb, data + hdrlen, size);
 
 	qrtr_node_assign(node, cb->src_node);
+
+	if (cb->dst_node != qrtr_local_nid &&
+	    cb->dst_node == qrtr_forward_peer(cb->src_node) &&
+	    (cb->type == QRTR_TYPE_DATA || cb->type == QRTR_TYPE_RESUME_TX)) {
+		skb_queue_tail(&qrtr_fwd_queue, skb);
+		schedule_work(&qrtr_fwd_work);
+		return 0;
+	}
 
 	if (cb->type == QRTR_TYPE_NEW_SERVER) {
 		/* Remote node endpoint can bridge other distant nodes */
@@ -1342,6 +1433,8 @@ static int __init qrtr_proto_init(void)
 {
 	int rc;
 
+	skb_queue_head_init(&qrtr_fwd_queue);
+
 	rc = proto_register(&qrtr_proto, 1);
 	if (rc)
 		return rc;
@@ -1366,6 +1459,8 @@ postcore_initcall(qrtr_proto_init);
 
 static void __exit qrtr_proto_fini(void)
 {
+	cancel_work_sync(&qrtr_fwd_work);
+	skb_queue_purge(&qrtr_fwd_queue);
 	qrtr_ns_remove();
 	sock_unregister(qrtr_family.family);
 	proto_unregister(&qrtr_proto);

@@ -29,6 +29,34 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep);
 
 int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len);
 
+/* Data for a service by its name. Same number as QRTR_TYPE_EXIT, which only
+ * the control port gets.
+ */
+#define QRTR_TYPE_DATA_NAME 8
+
+/* Fixed by Qualcomm's firmware: the audio DSP, and a modem behind PCIe */
+#define QRTR_NODE_EXT_ROUTER 2
+#define QRTR_NODE_EXT_MODEM 3
+#define QRTR_NODE_ADSP 5
+
+/**
+ * qrtr_forward_peer() - whose messages the host passes on to a node
+ * @nid: node id
+ *
+ * The audio DSP and a modem in a chip of its own set up a call's voice stream
+ * with each other. They have no link, so their messages go through the host.
+ *
+ * Return: the other node's id, 0 if there is none
+ */
+static inline unsigned int qrtr_forward_peer(unsigned int nid)
+{
+	if (nid == QRTR_NODE_EXT_MODEM)
+		return QRTR_NODE_ADSP;
+	if (nid == QRTR_NODE_ADSP)
+		return QRTR_NODE_EXT_MODEM;
+	return 0;
+}
+
 int qrtr_ns_init(void);
 
 void qrtr_ns_remove(void);
