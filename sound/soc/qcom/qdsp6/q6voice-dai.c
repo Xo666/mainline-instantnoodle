@@ -235,66 +235,49 @@ static const struct snd_kcontrol_new q6voice_kcontrols[] = {
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
 };
 
+#define Q6VOICE_TX_CTL(name, port, dai)					\
+	SOC_SINGLE_EXT(name, port, dai, 1, 0,				\
+		       q6voice_get_mixer_capture, q6voice_put_mixer_capture)
+
+#define Q6VOICE_RX_CTL(name, port, dai)					\
+	SOC_SINGLE_EXT(name, port, dai, 1, 0,				\
+		       q6voice_get_mixer_playback, q6voice_put_mixer_playback)
+
+#define Q6VOICE_TX_CTLS(dai)						\
+	Q6VOICE_TX_CTL("PRI_MI2S_TX", PRIMARY_MI2S_TX, dai), \
+	Q6VOICE_TX_CTL("SEC_MI2S_TX", SECONDARY_MI2S_TX, dai), \
+	Q6VOICE_TX_CTL("TERT_MI2S_TX", TERTIARY_MI2S_TX, dai), \
+	Q6VOICE_TX_CTL("QUAT_MI2S_TX", QUATERNARY_MI2S_TX, dai), \
+	Q6VOICE_TX_CTL("QUIN_MI2S_TX", QUINARY_MI2S_TX, dai), \
+	Q6VOICE_TX_CTL("VA_CODEC_DMA_TX_0", VA_CODEC_DMA_TX_0, dai), \
+	Q6VOICE_TX_CTL("TX_CODEC_DMA_TX_3", TX_CODEC_DMA_TX_3, dai),
+
 static const struct snd_kcontrol_new cs_voice_tx_mixer_controls[] = {
-	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("SEC_MI2S_TX", SECONDARY_MI2S_TX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("TERT_MI2S_TX", TERTIARY_MI2S_TX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("QUAT_MI2S_TX", QUATERNARY_MI2S_TX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("QUIN_MI2S_TX", QUINARY_MI2S_TX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
+	Q6VOICE_TX_CTLS(CS_VOICE)
 };
 
 static const struct snd_kcontrol_new voicemmode1_tx_mixer_controls[] = {
-	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("SEC_MI2S_TX", SECONDARY_MI2S_TX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("TERT_MI2S_TX", TERTIARY_MI2S_TX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("QUAT_MI2S_TX", QUATERNARY_MI2S_TX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-	SOC_SINGLE_EXT("QUIN_MI2S_TX", QUINARY_MI2S_TX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
+	Q6VOICE_TX_CTLS(VOICEMMODE1)
 };
 
-static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
-	SOC_SINGLE_EXT("CS-Voice", PRIMARY_MI2S_RX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-	SOC_SINGLE_EXT("VoiceMMode1", PRIMARY_MI2S_RX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-};
+#define Q6VOICE_RX_MIXER(port)						\
+static const struct snd_kcontrol_new port##_mixer_controls[] = {	\
+	Q6VOICE_RX_CTL("CS-Voice", port, CS_VOICE),			\
+	Q6VOICE_RX_CTL("VoiceMMode1", port, VOICEMMODE1),		\
+}
 
-static const struct snd_kcontrol_new secondary_mi2s_rx_mixer_controls[] = {
-	SOC_SINGLE_EXT("CS-Voice", SECONDARY_MI2S_RX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-	SOC_SINGLE_EXT("VoiceMMode1", SECONDARY_MI2S_RX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-};
+Q6VOICE_RX_MIXER(PRIMARY_MI2S_RX);
+Q6VOICE_RX_MIXER(SECONDARY_MI2S_RX);
+Q6VOICE_RX_MIXER(TERTIARY_MI2S_RX);
+Q6VOICE_RX_MIXER(QUATERNARY_MI2S_RX);
+Q6VOICE_RX_MIXER(QUINARY_MI2S_RX);
+Q6VOICE_RX_MIXER(WSA_CODEC_DMA_RX_0);
+Q6VOICE_RX_MIXER(RX_CODEC_DMA_RX_0);
 
-static const struct snd_kcontrol_new tertiary_mi2s_rx_mixer_controls[] = {
-	SOC_SINGLE_EXT("CS-Voice", TERTIARY_MI2S_RX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-	SOC_SINGLE_EXT("VoiceMMode1", TERTIARY_MI2S_RX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-};
-
-static const struct snd_kcontrol_new quaternary_mi2s_rx_mixer_controls[] = {
-	SOC_SINGLE_EXT("CS-Voice", QUATERNARY_MI2S_RX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-	SOC_SINGLE_EXT("VoiceMMode1", QUATERNARY_MI2S_RX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-};
-
-static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
-	SOC_SINGLE_EXT("CS-Voice", QUINARY_MI2S_RX, CS_VOICE, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-	SOC_SINGLE_EXT("VoiceMMode1", QUINARY_MI2S_RX, VOICEMMODE1, 1, 0,
-		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
-};
+#define Q6VOICE_RX_WIDGET(name, port)					\
+	SND_SOC_DAPM_MIXER(name " Voice Mixer", SND_SOC_NOPM, 0, 0,	\
+			   port##_mixer_controls,			\
+			   ARRAY_SIZE(port##_mixer_controls))
 
 static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("CS-VOICE_DL1", "CS-VOICE Playback", 0, SND_SOC_NOPM, 0, 0),
@@ -307,53 +290,42 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("VoiceMMode1 Capture Mixer", SND_SOC_NOPM, 0, 0,
 			   voicemmode1_tx_mixer_controls,
 			   ARRAY_SIZE(voicemmode1_tx_mixer_controls)),
-	SND_SOC_DAPM_MIXER("PRI_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
-			   primary_mi2s_rx_mixer_controls,
-			   ARRAY_SIZE(primary_mi2s_rx_mixer_controls)),
-	SND_SOC_DAPM_MIXER("SEC_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
-			   secondary_mi2s_rx_mixer_controls,
-			   ARRAY_SIZE(secondary_mi2s_rx_mixer_controls)),
-	SND_SOC_DAPM_MIXER("TERT_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
-			   tertiary_mi2s_rx_mixer_controls,
-			   ARRAY_SIZE(tertiary_mi2s_rx_mixer_controls)),
-	SND_SOC_DAPM_MIXER("QUAT_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
-			   quaternary_mi2s_rx_mixer_controls,
-			   ARRAY_SIZE(quaternary_mi2s_rx_mixer_controls)),
-	SND_SOC_DAPM_MIXER("QUIN_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
-			   quinary_mi2s_rx_mixer_controls,
-			   ARRAY_SIZE(quinary_mi2s_rx_mixer_controls)),
+	Q6VOICE_RX_WIDGET("PRI_MI2S_RX", PRIMARY_MI2S_RX),
+	Q6VOICE_RX_WIDGET("SEC_MI2S_RX", SECONDARY_MI2S_RX),
+	Q6VOICE_RX_WIDGET("TERT_MI2S_RX", TERTIARY_MI2S_RX),
+	Q6VOICE_RX_WIDGET("QUAT_MI2S_RX", QUATERNARY_MI2S_RX),
+	Q6VOICE_RX_WIDGET("QUIN_MI2S_RX", QUINARY_MI2S_RX),
+	Q6VOICE_RX_WIDGET("WSA_CODEC_DMA_RX_0", WSA_CODEC_DMA_RX_0),
+	Q6VOICE_RX_WIDGET("RX_CODEC_DMA_RX_0", RX_CODEC_DMA_RX_0),
 };
 
+#define Q6VOICE_TX_ROUTES(port)						\
+	{ "CS-Voice Capture Mixer", port, port },			\
+	{ "VoiceMMode1 Capture Mixer", port, port }
+
+#define Q6VOICE_RX_ROUTES(port)						\
+	{ port " Voice Mixer", "CS-Voice", "CS-VOICE_DL1" },		\
+	{ port " Voice Mixer", "VoiceMMode1", "VOICEMMODE1_DL1" },	\
+	{ port, NULL, port " Voice Mixer" }
+
 static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
-	{ "CS-Voice Capture Mixer",	"PRI_MI2S_TX",	"PRI_MI2S_TX" },
-	{ "CS-Voice Capture Mixer",	"SEC_MI2S_TX",	"SEC_MI2S_TX" },
-	{ "CS-Voice Capture Mixer",	"TERT_MI2S_TX",	"TERT_MI2S_TX" },
-	{ "CS-Voice Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
-	{ "CS-Voice Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
-	{ "CS-VOICE_UL1",		NULL,		"CS-Voice Capture Mixer" },
-	{ "VoiceMMode1 Capture Mixer",	"PRI_MI2S_TX",	"PRI_MI2S_TX" },
-	{ "VoiceMMode1 Capture Mixer",	"SEC_MI2S_TX",	"SEC_MI2S_TX" },
-	{ "VoiceMMode1 Capture Mixer",	"TERT_MI2S_TX",	"TERT_MI2S_TX" },
-	{ "VoiceMMode1 Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
-	{ "VoiceMMode1 Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
-	{ "VOICEMMODE1_UL1",		NULL,		"VoiceMMode1 Capture Mixer" },
+	Q6VOICE_TX_ROUTES("PRI_MI2S_TX"),
+	Q6VOICE_TX_ROUTES("SEC_MI2S_TX"),
+	Q6VOICE_TX_ROUTES("TERT_MI2S_TX"),
+	Q6VOICE_TX_ROUTES("QUAT_MI2S_TX"),
+	Q6VOICE_TX_ROUTES("QUIN_MI2S_TX"),
+	Q6VOICE_TX_ROUTES("VA_CODEC_DMA_TX_0"),
+	Q6VOICE_TX_ROUTES("TX_CODEC_DMA_TX_3"),
+	{ "CS-VOICE_UL1", NULL, "CS-Voice Capture Mixer" },
+	{ "VOICEMMODE1_UL1", NULL, "VoiceMMode1 Capture Mixer" },
 
-	{ "PRI_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
-	{ "SEC_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
-	{ "TERT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
-	{ "QUAT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
-	{ "QUIN_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
-	{ "PRI_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
-	{ "SEC_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
-	{ "TERT_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
-	{ "QUAT_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
-	{ "QUIN_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
-
-	{ "PRI_MI2S_RX",		NULL,		"PRI_MI2S_RX Voice Mixer" },
-	{ "SEC_MI2S_RX",		NULL,		"SEC_MI2S_RX Voice Mixer" },
-	{ "TERT_MI2S_RX",		NULL,		"TERT_MI2S_RX Voice Mixer" },
-	{ "QUAT_MI2S_RX",		NULL,		"QUAT_MI2S_RX Voice Mixer" },
-	{ "QUIN_MI2S_RX",		NULL,		"QUIN_MI2S_RX Voice Mixer" },
+	Q6VOICE_RX_ROUTES("PRI_MI2S_RX"),
+	Q6VOICE_RX_ROUTES("SEC_MI2S_RX"),
+	Q6VOICE_RX_ROUTES("TERT_MI2S_RX"),
+	Q6VOICE_RX_ROUTES("QUAT_MI2S_RX"),
+	Q6VOICE_RX_ROUTES("QUIN_MI2S_RX"),
+	Q6VOICE_RX_ROUTES("WSA_CODEC_DMA_RX_0"),
+	Q6VOICE_RX_ROUTES("RX_CODEC_DMA_RX_0"),
 };
 
 static unsigned int q6voice_reg_read(struct snd_soc_component *component,
