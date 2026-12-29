@@ -57,6 +57,8 @@ static inline unsigned int qrtr_forward_peer(unsigned int nid)
 	return 0;
 }
 
+bool qrtr_same_endpoint(unsigned int nid1, unsigned int nid2);
+
 int qrtr_ns_init(void);
 
 void qrtr_ns_remove(void);

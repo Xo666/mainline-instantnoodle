@@ -488,8 +488,12 @@ static int ctrl_cmd_del_client(struct sockaddr_qrtr *from,
 	iv.iov_base = &pkt;
 	iv.iov_len = sizeof(pkt);
 
-	/* Don't accept spoofed messages */
-	if (from->sq_node != node_id)
+	/*
+	 * Don't accept spoofed messages. A modem's router speaks for the other
+	 * nodes behind its link.
+	 */
+	if (from->sq_node != node_id &&
+	    !qrtr_same_endpoint(from->sq_node, node_id))
 		return -EINVAL;
 
 	/* Local DEL_CLIENT messages comes from the port being closed */
@@ -511,10 +515,11 @@ static int ctrl_cmd_del_client(struct sockaddr_qrtr *from,
 	/* Remove the server belonging to this port but don't broadcast
 	 * DEL_SERVER. Neighbours would've already removed the server belonging
 	 * to this port due to the DEL_CLIENT broadcast from qrtr_port_remove().
+	 * Only the host tells a remote node's forward peer, though.
 	 */
 	node = node_get(node_id);
 	if (node)
-		server_del(node, port, false);
+		server_del(node, port, node_id != qrtr_ns.local_node);
 
 	/* Advertise the removal of this client to all local servers */
 	local_node = node_get(qrtr_ns.local_node);

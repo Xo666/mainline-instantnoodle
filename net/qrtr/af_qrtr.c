@@ -406,6 +406,27 @@ static struct qrtr_node *qrtr_node_lookup(unsigned int nid)
 	return node;
 }
 
+/**
+ * qrtr_same_endpoint() - whether two remote nodes are behind the same endpoint
+ * @nid1: node id
+ * @nid2: node id
+ *
+ * Return: false as well if a node isn't known, or is the local one
+ */
+bool qrtr_same_endpoint(unsigned int nid1, unsigned int nid2)
+{
+	struct qrtr_node *node;
+	unsigned long flags;
+	bool same;
+
+	spin_lock_irqsave(&qrtr_nodes_lock, flags);
+	node = radix_tree_lookup(&qrtr_nodes, nid1);
+	same = node && node == radix_tree_lookup(&qrtr_nodes, nid2);
+	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
+
+	return same;
+}
+
 /* Assign node id to node.
  *
  * This is mostly useful for automatic node id assignment, based on
