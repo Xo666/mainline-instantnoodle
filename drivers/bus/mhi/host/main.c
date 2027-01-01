@@ -295,9 +295,14 @@ int mhi_destroy_device(struct device *dev, void *data)
 	dl_chan = mhi_dev->dl_chan;
 
 	/*
-	 * If execution environment is specified, remove only those devices that
-	 * started in them based on ee_mask for the channels as we move on to a
-	 * different execution environment
+	 * If execution environment is specified, remove only those devices whose
+	 * channels are not valid in it based on ee_mask for the channels as we
+	 * move on to a different execution environment. A device whose channels
+	 * survive the transition must stay: destroying it also resets the
+	 * channel on the device, and an execution environment that reuses a
+	 * channel carried over from the previous one (SDX55M apps.mbn's
+	 * remotefs_sahara crash-dump client on the SAHARA channels in AMSS)
+	 * finds a reset channel dead.
 	 */
 	if (data)
 		ee = *(enum mhi_ee_type *)data;
@@ -310,15 +315,25 @@ int mhi_destroy_device(struct device *dev, void *data)
 	 * this.
 	 */
 	if (ul_chan) {
-		if (ee != MHI_EE_MAX && !(ul_chan->ee_mask & BIT(ee)))
-			return 0;
+		if (ee != MHI_EE_MAX) {
+			bool keep = mhi_cntrl->sbl_quirks ?
+				    !!(ul_chan->ee_mask & BIT(ee)) :
+				    !(ul_chan->ee_mask & BIT(ee));
+			if (keep)
+				return 0;
+		}
 
 		put_device(&ul_chan->mhi_dev->dev);
 	}
 
 	if (dl_chan) {
-		if (ee != MHI_EE_MAX && !(dl_chan->ee_mask & BIT(ee)))
-			return 0;
+		if (ee != MHI_EE_MAX) {
+			bool keep = mhi_cntrl->sbl_quirks ?
+				    !!(dl_chan->ee_mask & BIT(ee)) :
+				    !(dl_chan->ee_mask & BIT(ee));
+			if (keep)
+				return 0;
+		}
 
 		put_device(&dl_chan->mhi_dev->dev);
 	}
@@ -477,6 +492,30 @@ irqreturn_t mhi_irq_handler(int irq_number, void *dev)
 
 	return IRQ_HANDLED;
 }
+
+/**
+ * mhi_poll_event_rings - Poll all event rings for pending events
+ * @mhi_cntrl: MHI controller
+ *
+ * MSI workaround: manually check each event ring and schedule its
+ * processing tasklet if events are pending. Use this from a timer
+ * or workqueue when MSI delivery is unreliable.
+ */
+void mhi_poll_event_rings(struct mhi_controller *mhi_cntrl)
+{
+	struct mhi_event *mhi_event = mhi_cntrl->mhi_event;
+	int i;
+
+	if (!mhi_cntrl->mhi_ctxt)
+		return;
+
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++) {
+		if (mhi_event->offload_ev)
+			continue;
+		mhi_irq_handler(0, mhi_event);
+	}
+}
+EXPORT_SYMBOL_GPL(mhi_poll_event_rings);
 
 irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
 {
@@ -786,6 +825,8 @@ static void mhi_process_cmd_completion(struct mhi_controller *mhi_cntrl,
 	struct mhi_ring *mhi_ring = &cmd_ring->ring;
 	struct mhi_ring_element *cmd_pkt;
 	struct mhi_chan *mhi_chan;
+	struct mhi_sfr_info *sfr_info;
+	enum mhi_cmd_type type;
 	u32 chan;
 
 	if (!is_valid_ring_ptr(mhi_ring, ptr)) {
@@ -795,6 +836,17 @@ static void mhi_process_cmd_completion(struct mhi_controller *mhi_cntrl,
 	}
 
 	cmd_pkt = mhi_to_virtual(mhi_ring, ptr);
+
+	type = MHI_TRE_GET_CMD_TYPE(cmd_pkt);
+	if (type == MHI_CMD_SFR_CFG) {
+		sfr_info = mhi_cntrl->mhi_sfr;
+		if (sfr_info) {
+			sfr_info->ccs = MHI_TRE_GET_EV_CODE(tre);
+			complete(&sfr_info->completion);
+		}
+		mhi_del_ring_element(mhi_cntrl, mhi_ring);
+		return;
+	}
 
 	chan = MHI_TRE_GET_CMD_CHID(cmd_pkt);
 
@@ -1311,6 +1363,11 @@ int mhi_send_cmd(struct mhi_controller *mhi_cntrl,
 		cmd_tre->ptr = MHI_TRE_CMD_START_PTR;
 		cmd_tre->dword[0] = MHI_TRE_CMD_START_DWORD0;
 		cmd_tre->dword[1] = MHI_TRE_CMD_START_DWORD1(chan);
+		break;
+	case MHI_CMD_SFR_CFG:
+		cmd_tre->ptr = MHI_TRE_CMD_SFR_CFG_PTR(mhi_cntrl->mhi_sfr->dma_addr);
+		cmd_tre->dword[0] = MHI_TRE_CMD_SFR_CFG_DWORD0(mhi_cntrl->mhi_sfr->len - 1);
+		cmd_tre->dword[1] = MHI_TRE_CMD_SFR_CFG_DWORD1;
 		break;
 	default:
 		dev_err(dev, "Command not supported\n");

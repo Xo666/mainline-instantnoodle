@@ -352,7 +352,8 @@ void mhi_pm_m1_transition(struct mhi_controller *mhi_cntrl)
 
 		/* If there are any pending resources, exit M2 immediately */
 		if (unlikely(atomic_read(&mhi_cntrl->pending_pkts) ||
-			     atomic_read(&mhi_cntrl->dev_wake))) {
+			     atomic_read(&mhi_cntrl->dev_wake) ||
+			     mhi_cntrl->no_m2)) {
 			dev_dbg(dev,
 				"Exiting M2, pending_pkts: %d dev_wake: %d\n",
 				atomic_read(&mhi_cntrl->pending_pkts),
@@ -397,6 +398,10 @@ static int mhi_pm_mission_mode_transition(struct mhi_controller *mhi_cntrl)
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	enum mhi_ee_type ee = MHI_EE_MAX, current_ee = mhi_cntrl->ee;
 	int i, ret;
+	u32 chdb_off, erdb_off;
+	void __iomem *base = mhi_cntrl->regs;
+	void __iomem *new_wake_db;
+	unsigned long flags;
 
 	dev_dbg(dev, "Processing Mission Mode transition\n");
 
@@ -415,10 +420,76 @@ static int mhi_pm_mission_mode_transition(struct mhi_controller *mhi_cntrl)
 
 	wake_up_all(&mhi_cntrl->state_event);
 
-	device_for_each_child(&mhi_cntrl->mhi_dev->dev, &current_ee,
+	/*
+	 * Remove only the devices whose channels do not carry into the new
+	 * execution environment. A channel marked valid in both the old and
+	 * the new environment must keep its state: the device side carries
+	 * it across the transition, and resetting it from the host breaks the
+	 * new environment's client (the r8q SDX55M's AMSS remotefs_sahara
+	 * asserts at remotefs_sahara.c:850 when the SBL SAHARA channels it
+	 * reuses are reset here; captured through MHI_CMD_SFR_CFG,
+	 * 2026-11-19).
+	 */
+	device_for_each_child(&mhi_cntrl->mhi_dev->dev,
+			      mhi_cntrl->sbl_quirks ? &ee : &current_ee,
 			      mhi_destroy_device);
 	mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_EE_MISSION_MODE);
 	mhi_uevent_notify(mhi_cntrl, mhi_cntrl->ee);
+
+	/*
+	 * Re-read doorbell offsets before __mhi_device_get_sync(): during
+	 * SBL-to-AMSS transition the device may change CHDBOFF/ERDBOFF, and
+	 * __mhi_device_get_sync() writes wake_db. Updating wake_db first
+	 * prevents ringing the stale SBL offset (which lands on a regular
+	 * channel doorbell in AMSS). Only update host structs -- do NOT
+	 * re-write device registers (CCABAP, ECABAP, MHICFG, etc.).
+	 */
+	if (mhi_cntrl->sbl_quirks) {
+		ret = mhi_read_reg(mhi_cntrl, base, CHDBOFF, &chdb_off);
+		if (ret) {
+			dev_err(dev, "Failed to read CHDBOFF in mission mode: %d\n", ret);
+			return ret;
+		}
+
+		if (chdb_off >= mhi_cntrl->reg_len - (8 * MHI_DEV_WAKE_DB)) {
+			dev_err(dev, "Mission mode CHDBOFF 0x%x out of range: 0x%zx\n",
+				chdb_off, mhi_cntrl->reg_len - (8 * MHI_DEV_WAKE_DB));
+			return -ERANGE;
+		}
+
+		ret = mhi_read_reg(mhi_cntrl, base, ERDBOFF, &erdb_off);
+		if (ret) {
+			dev_err(dev, "Failed to read ERDBOFF in mission mode: %d\n", ret);
+			return ret;
+		}
+
+		if (erdb_off >= mhi_cntrl->reg_len - (8 * mhi_cntrl->total_ev_rings)) {
+			dev_err(dev, "Mission mode ERDBOFF 0x%x out of range: 0x%zx\n",
+				erdb_off, mhi_cntrl->reg_len - (8 * mhi_cntrl->total_ev_rings));
+			return -ERANGE;
+		}
+
+		dev_info(dev, "Mission mode doorbell offsets: CHDBOFF=0x%x ERDBOFF=0x%x\n",
+			 chdb_off, erdb_off);
+
+		new_wake_db = base + chdb_off + (8 * MHI_DEV_WAKE_DB);
+		spin_lock_irqsave(&mhi_cntrl->wlock, flags);
+		if (mhi_cntrl->wake_db != new_wake_db) {
+			mhi_cntrl->wake_db = new_wake_db;
+			mhi_cntrl->wake_set = false;
+		}
+		spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+
+		for (i = 0; i < mhi_cntrl->max_chan; i++)
+			mhi_cntrl->mhi_chan[i].tre_ring.db_addr =
+				base + chdb_off + i * sizeof(u64);
+
+		mhi_event = mhi_cntrl->mhi_event;
+		for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++)
+			if (!mhi_event->offload_ev)
+				mhi_event->ring.db_addr =
+					base + erdb_off + i * sizeof(u64);
+	}
 
 	/* Force MHI to be in M0 state before continuing */
 	ret = __mhi_device_get_sync(mhi_cntrl);
@@ -452,6 +523,8 @@ static int mhi_pm_mission_mode_transition(struct mhi_controller *mhi_cntrl)
 	}
 
 	read_unlock_bh(&mhi_cntrl->pm_lock);
+
+	mhi_init_sfr(mhi_cntrl);
 
 	/*
 	 * The MHI devices are only created when the client device switches its
@@ -531,6 +604,20 @@ skip_mhi_reset:
 	mutex_unlock(&mhi_cntrl->pm_mutex);
 	dev_dbg(dev, "Waiting for all pending threads to complete\n");
 	wake_up_all(&mhi_cntrl->state_event);
+
+	if (mhi_cntrl->mhi_sfr && mhi_cntrl->mhi_sfr->buf_addr) {
+		struct mhi_sfr_info *sfr_info = mhi_cntrl->mhi_sfr;
+
+		memcpy(sfr_info->str, sfr_info->buf_addr, sfr_info->len);
+		sfr_info->str[sfr_info->len - 1] = '\0';
+		if (sfr_info->str[0])
+			dev_err(dev, "MHI SFR failure reason: %s\n", sfr_info->str);
+		else
+			dev_info(dev, "MHI SFR buffer empty at disable\n");
+		dma_free_coherent(mhi_cntrl->cntrl_dev, sfr_info->len,
+				  sfr_info->buf_addr, sfr_info->dma_addr);
+		sfr_info->buf_addr = NULL;
+	}
 
 	/*
 	 * Only destroy the 'struct device' for channels if indicated by the
@@ -697,6 +784,20 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 	dev_dbg(dev, "Waiting for all pending threads to complete\n");
 	wake_up_all(&mhi_cntrl->state_event);
 
+	if (mhi_cntrl->mhi_sfr && mhi_cntrl->mhi_sfr->buf_addr) {
+		struct mhi_sfr_info *sfr_info = mhi_cntrl->mhi_sfr;
+
+		memcpy(sfr_info->str, sfr_info->buf_addr, sfr_info->len);
+		sfr_info->str[sfr_info->len - 1] = '\0';
+		if (sfr_info->str[0])
+			dev_err(dev, "MHI SFR failure reason: %s\n", sfr_info->str);
+		else
+			dev_info(dev, "MHI SFR buffer empty at disable\n");
+		dma_free_coherent(mhi_cntrl->cntrl_dev, sfr_info->len,
+				  sfr_info->buf_addr, sfr_info->dma_addr);
+		sfr_info->buf_addr = NULL;
+	}
+
 	dev_dbg(dev, "Reset all active channels and remove MHI devices\n");
 	device_for_each_child(&mhi_cntrl->mhi_dev->dev, NULL, mhi_destroy_device);
 
@@ -823,7 +924,24 @@ void mhi_pm_st_worker(struct work_struct *work)
 		case DEV_ST_TRANSITION_SBL:
 			write_lock_irq(&mhi_cntrl->pm_lock);
 			mhi_cntrl->ee = MHI_EE_SBL;
+			/*
+			 * Embedded modems stay in SBL until the host
+			 * uploads firmware via SAHARA. Transition PM
+			 * to M0 so SBL channel drivers can call
+			 * mhi_device_get_sync() without timing out.
+			 */
+			if (mhi_cntrl->sbl_quirks && mhi_cntrl->pm_state == MHI_PM_POR) {
+				enum mhi_pm_state cur_state;
+
+				mhi_cntrl->dev_state = MHI_STATE_M0;
+				cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0);
+				if (cur_state != MHI_PM_M0)
+					dev_warn(&mhi_cntrl->mhi_dev->dev,
+						 "Failed to enter M0 in SBL: %s\n",
+						 to_mhi_pm_state_str(cur_state));
+			}
 			write_unlock_irq(&mhi_cntrl->pm_lock);
+			wake_up_all(&mhi_cntrl->state_event);
 			/*
 			 * The MHI devices are only created when the client
 			 * device switches its Execution Environment (EE) to
@@ -847,6 +965,28 @@ void mhi_pm_st_worker(struct work_struct *work)
 			break;
 		case DEV_ST_TRANSITION_READY:
 			mhi_ready_state_transition(mhi_cntrl);
+			/*
+			 * If the device was already in SBL when we powered
+			 * up, mhi_async_power_up queued READY (not PBL),
+			 * so mhi_fw_load_handler was never called. Check
+			 * EE after READY setup completes and queue the SBL
+			 * transition so PM reaches M0 and SBL devices are
+			 * created.
+			 */
+			if (mhi_cntrl->sbl_quirks) {
+				write_lock_irq(&mhi_cntrl->pm_lock);
+				if (MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state)) {
+					enum mhi_ee_type ee;
+
+					ee = mhi_get_exec_env(mhi_cntrl);
+					write_unlock_irq(&mhi_cntrl->pm_lock);
+					if (ee == MHI_EE_SBL)
+						mhi_queue_state_transition(mhi_cntrl,
+									   DEV_ST_TRANSITION_SBL);
+				} else {
+					write_unlock_irq(&mhi_cntrl->pm_lock);
+				}
+			}
 			break;
 		case DEV_ST_TRANSITION_SYS_ERR:
 			mhi_pm_sys_error_transition(mhi_cntrl);
@@ -1071,7 +1211,8 @@ static void mhi_assert_dev_wake(struct mhi_controller *mhi_cntrl, bool force)
 		spin_lock_irqsave(&mhi_cntrl->wlock, flags);
 		atomic_inc(&mhi_cntrl->dev_wake);
 		if (MHI_WAKE_DB_FORCE_SET_VALID(mhi_cntrl->pm_state) &&
-		    !mhi_cntrl->wake_set) {
+		    (!mhi_cntrl->wake_set ||
+		     (mhi_cntrl->sbl_quirks && mhi_cntrl->pm_state == MHI_PM_M2))) {
 			mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, 1);
 			mhi_cntrl->wake_set = true;
 		}
@@ -1111,7 +1252,7 @@ static void mhi_deassert_dev_wake(struct mhi_controller *mhi_cntrl,
 	spin_lock_irqsave(&mhi_cntrl->wlock, flags);
 	if ((atomic_dec_return(&mhi_cntrl->dev_wake) == 0) &&
 	    MHI_WAKE_DB_CLEAR_VALID(mhi_cntrl->pm_state) && !override &&
-	    mhi_cntrl->wake_set) {
+	    !mhi_cntrl->no_m2 && mhi_cntrl->wake_set) {
 		mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, 0);
 		mhi_cntrl->wake_set = false;
 	}
@@ -1151,7 +1292,7 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 
 	/* Confirm that the device is in valid exec env */
-	if (!MHI_POWER_UP_CAPABLE(current_ee)) {
+	if (!mhi_power_up_capable(mhi_cntrl, current_ee)) {
 		dev_err(dev, "%s is not a valid EE for power on\n",
 			TO_MHI_EXEC_STR(current_ee));
 		ret = -EIO;

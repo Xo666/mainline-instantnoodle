@@ -55,6 +55,20 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
 
 }
 
+static bool sm8250_is_voice_capture(struct snd_soc_pcm_runtime *be)
+{
+	struct snd_soc_dai *cpu_dai;
+	struct snd_soc_dpcm *dpcm;
+
+	for_each_dpcm_fe(be, SNDRV_PCM_STREAM_CAPTURE, dpcm) {
+		cpu_dai = snd_soc_rtd_to_cpu(dpcm->fe, 0);
+		if (!strcmp(cpu_dai->component->driver->name, "q6voice-dai"))
+			return true;
+	}
+
+	return false;
+}
+
 static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				     struct snd_pcm_hw_params *params)
 {
@@ -67,6 +81,10 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+
+	/* The DSP's voice processing takes one microphone */
+	if (sm8250_is_voice_capture(rtd))
+		channels->min = channels->max = 1;
 
 	return 0;
 }

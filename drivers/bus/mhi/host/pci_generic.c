@@ -12,10 +12,13 @@
 #include <linux/device.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
+
+#include "internal.h"
 
 #define MHI_PCI_DEFAULT_BAR_NUM 0
 
@@ -46,7 +49,12 @@
  * @sideband_wake: Devices using dedicated sideband GPIO for wakeup instead
  *		   of inband wake support (such as sdx24)
  * @no_m3: M3 not supported
+ * @no_m2: Keep device wake asserted to prevent M1/M2 low-power transitions
+ * @no_aspm: Disable PCIe ASPM/L1ss link states before saving PCI state
  * @reset_on_remove: Set true for devices that require SoC during driver removal
+ * @poll_events: Poll event rings as a fallback alongside MSI delivery
+ * @sbl_quirks: Enable embedded flashless modem SBL/AMSS core quirks
+ * @async_recovery: Use asynchronous power-up in recovery and PCI reset
  */
 struct mhi_pci_dev_info {
 	const struct mhi_controller_config *config;
@@ -61,7 +69,12 @@ struct mhi_pci_dev_info {
 	unsigned int mru_default;
 	bool sideband_wake;
 	bool no_m3;
+	bool no_m2;
+	bool no_aspm;
 	bool reset_on_remove;
+	bool poll_events;
+	bool sbl_quirks;
+	bool async_recovery;
 };
 
 #define MHI_CHANNEL_CONFIG_UL(ch_num, ch_name, el_count, ev_ring) \
@@ -182,6 +195,36 @@ struct mhi_pci_dev_info {
 		.offload_channel = false,		\
 		.doorbell_mode_switch = false,		\
 	}
+
+#define MHI_CHANNEL_CONFIG_UL_SBL_AMSS(ch_num, ch_name, el_count, ev_ring) \
+	{						\
+		.num = ch_num,				\
+		.name = ch_name,			\
+		.num_elements = el_count,		\
+		.event_ring = ev_ring,			\
+		.dir = DMA_TO_DEVICE,			\
+		.ee_mask = BIT(MHI_EE_SBL) | BIT(MHI_EE_AMSS),	\
+		.pollcfg = 0,				\
+		.doorbell = MHI_DB_BRST_DISABLE,	\
+		.lpm_notify = false,			\
+		.offload_channel = false,		\
+		.doorbell_mode_switch = false,		\
+	}						\
+
+#define MHI_CHANNEL_CONFIG_DL_SBL_AMSS(ch_num, ch_name, el_count, ev_ring) \
+	{						\
+		.num = ch_num,				\
+		.name = ch_name,			\
+		.num_elements = el_count,		\
+		.event_ring = ev_ring,			\
+		.dir = DMA_FROM_DEVICE,			\
+		.ee_mask = BIT(MHI_EE_SBL) | BIT(MHI_EE_AMSS),	\
+		.pollcfg = 0,				\
+		.doorbell = MHI_DB_BRST_DISABLE,	\
+		.lpm_notify = false,			\
+		.offload_channel = false,		\
+		.doorbell_mode_switch = false,		\
+	}						\
 
 #define MHI_CHANNEL_CONFIG_UL_FP(ch_num, ch_name, el_count, ev_ring) \
 	{						\
@@ -431,6 +474,119 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx24_info = {
 	.dma_data_width = 32,
 	.sideband_wake = true,
 };
+static const struct mhi_channel_config mhi_samsung_r8q_sdx55_channels[] = {
+	/*
+	 * apps.mbn's remotefs_sahara uses the SAHARA channels in AMSS to
+	 * stream subsystem crash dumps (Sahara memory-debug mode). With
+	 * SBL-only masks the MHI core tears the channels down at the
+	 * SBL -> AMSS transition, the remotefs_sahara transmit fails, and
+	 * apps.mbn asserts (remotefs_sahara.c:850, captured through
+	 * MHI_CMD_SFR_CFG on 2026-11-19), resetting the whole modem about
+	 * 22 s after mission mode. Stock keeps the channels valid in AMSS.
+	 */
+	MHI_CHANNEL_CONFIG_UL_SBL_AMSS(2, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_DL_SBL_AMSS(3, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 64, 3),
+	MHI_CHANNEL_CONFIG_UL(10, "EFS", 128, 1),
+	MHI_CHANNEL_CONFIG_DL(11, "EFS", 128, 1),
+	/* Channels 14/15 stay silent on r8q; QMI sits on 16/17 (stock QMI1) */
+	MHI_CHANNEL_CONFIG_UL(16, "QMI", 16, 1),
+	MHI_CHANNEL_CONFIG_DL(17, "QMI", 16, 2),
+	MHI_CHANNEL_CONFIG_UL(18, "IP_CTRL", 64, 2),
+	MHI_CHANNEL_CONFIG_DL(19, "IP_CTRL", 64, 2),
+	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 64, 2),
+	MHI_CHANNEL_CONFIG_DL(21, "IPCR", 64, 2),
+	MHI_CHANNEL_CONFIG_UL(32, "DUN", 64, 3),
+	MHI_CHANNEL_CONFIG_DL(33, "DUN", 64, 3),
+	MHI_CHANNEL_CONFIG_UL_FP(34, "FIREHOSE", 32, 1),
+	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 1),
+	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 128, 4),
+	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 128, 5),
+};
+
+static struct mhi_event_config mhi_samsung_r8q_sdx55_events[] = {
+	/* ER0 for ctrl, ER1..3 SW data, ER4..5 dedicated HW data rings */
+	MHI_EVENT_CONFIG_CTRL(0, 32),
+	MHI_EVENT_CONFIG_SW_DATA(1, 256),
+	MHI_EVENT_CONFIG_SW_DATA(2, 256),
+	MHI_EVENT_CONFIG_SW_DATA(3, 256),
+	MHI_EVENT_CONFIG_HW_DATA(4, 1024, 100),
+	MHI_EVENT_CONFIG_HW_DATA(5, 2048, 101),
+};
+
+static const struct mhi_controller_config mhi_samsung_r8q_sdx55_config = {
+	.max_channels = 128,
+	.timeout_ms = 20000,
+	.ready_timeout_ms = 50000,
+	.num_channels = ARRAY_SIZE(mhi_samsung_r8q_sdx55_channels),
+	.ch_cfg = mhi_samsung_r8q_sdx55_channels,
+	.num_events = ARRAY_SIZE(mhi_samsung_r8q_sdx55_events),
+	.event_cfg = mhi_samsung_r8q_sdx55_events,
+};
+
+static const struct mhi_pci_dev_info mhi_samsung_r8q_sdx55_info = {
+	.name = "qcom-sdx55m",
+	.fw = "qcom/sdx55m/sbl1.mbn",
+	.edl = "qcom/sdx55m/edl.mbn",
+	.edl_trigger = true,
+	.config = &mhi_samsung_r8q_sdx55_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	/*
+	 * SDX55M apps.mbn caps its static PCIe outbound ATU space at 0x3fffd000
+	 * (1 GiB - 12 KiB) and truncates the MHI window size (limit - base + 1)
+	 * to u32. With a 32-bit mask, 0..0xffffffff wraps size to 0 and top-down
+	 * dma-iommu allocations land at 0xffff0000+ outside the ATU; 29 bits
+	 * (0x1fffffff) avoids overflow and keeps all IOVAs inside 1 GiB.
+	 */
+	.dma_data_width = 29,
+	.mru_default = 32768,
+	.sideband_wake = false,
+	/*
+	 * The first M3 after the mission ports appear lands while the AMSS
+	 * link is still settling and is followed by a Completion Timeout and
+	 * a link reset; the reference port disables M3 for the same reason.
+	 */
+	.no_m3 = true,
+	/*
+	 * SDX55M firmware enters M1/M2 shortly after asserting mdm2ap_status
+	 * and gates its PCIe clocks even with ASPM/L1ss disabled, causing
+	 * RxErr/CmpltTO and Link Down. Keep MHI_DEV_WAKE_DB asserted.
+	 */
+	.no_m2 = true,
+	/*
+	 * pcie-qcom enables PCIE_LINK_STATE_ALL, including L0s (unsupported by
+	 * stock DT qcom,no-l0s-supported) and L1ss, causing RxErr/CmpltTO.
+	 */
+	.no_aspm = true,
+	.sbl_quirks = true,
+	.async_recovery = true,
+	/* Poll event rings as a safety net for completion events during SBL/AMSS */
+	.poll_events = true,
+};
+
+/*
+ * The same modem in the OnePlus 8. Its MSIs arrive, so nothing polls, and its
+ * M3 works once the link is powered off with it: in D3hot the modem's PME
+ * does not reach the host and the modem gives up its link, in D3cold it
+ * pulls WAKE#.
+ */
+static const struct mhi_pci_dev_info mhi_oneplus_sdx55_info = {
+	.name = "qcom-sdx55m",
+	.fw = "qcom/sdx55m/sbl1.mbn",
+	.edl = "qcom/sdx55m/edl.mbn",
+	.edl_trigger = true,
+	.config = &mhi_samsung_r8q_sdx55_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 29,
+	.mru_default = 32768,
+	.sideband_wake = false,
+	.no_m2 = true,
+	.no_aspm = true,
+	.sbl_quirks = true,
+	.async_recovery = true,
+};
+
 
 static const struct mhi_channel_config mhi_quectel_em1xx_channels[] = {
 	MHI_CHANNEL_CONFIG_UL(0, "NMEA", 32, 0),
@@ -1058,6 +1214,8 @@ struct mhi_pci_device {
 	struct pci_saved_state *pci_state;
 	struct work_struct recovery_work;
 	struct timer_list health_check_timer;
+	struct delayed_work poll_work;
+	const struct mhi_pci_dev_info *info;
 	unsigned long status;
 	bool reset_on_remove;
 };
@@ -1216,6 +1374,8 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
+#define MHI_PCI_POLL_INTERVAL_MS	50
+
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
@@ -1228,6 +1388,8 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 
 	if (pdev->is_physfn)
 		timer_delete(&mhi_pdev->health_check_timer);
+	if (mhi_pdev->info && mhi_pdev->info->poll_events)
+		cancel_delayed_work_sync(&mhi_pdev->poll_work);
 
 	pm_runtime_forbid(&pdev->dev);
 
@@ -1248,7 +1410,10 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (err)
 		goto err_try_reset;
 
-	err = mhi_sync_power_up(mhi_cntrl);
+	if (mhi_pdev->info && mhi_pdev->info->async_recovery)
+		err = mhi_async_power_up(mhi_cntrl);
+	else
+		err = mhi_sync_power_up(mhi_cntrl);
 	if (err)
 		goto err_unprepare;
 
@@ -1258,6 +1423,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 
 	if (pdev->is_physfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+	if (mhi_pdev->info && mhi_pdev->info->poll_events)
+		schedule_delayed_work(&mhi_pdev->poll_work,
+				      msecs_to_jiffies(MHI_PCI_POLL_INTERVAL_MS));
 
 	return;
 
@@ -1287,6 +1455,21 @@ static void health_check(struct timer_list *t)
 
 	/* reschedule in two seconds */
 	mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+}
+
+static void mhi_pci_poll_worker(struct work_struct *work)
+{
+	struct mhi_pci_device *mhi_pdev =
+		container_of(work, struct mhi_pci_device, poll_work.work);
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
+		return;
+
+	mhi_poll_event_rings(mhi_cntrl);
+
+	schedule_delayed_work(&mhi_pdev->poll_work,
+			      msecs_to_jiffies(MHI_PCI_POLL_INTERVAL_MS));
 }
 
 static int mhi_pci_generic_edl_trigger(struct mhi_controller *mhi_cntrl)
@@ -1332,6 +1515,18 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	unsigned int dma_data_width;
 	int err;
 
+	/*
+	 * The external flashless SDX55M of the Samsung r8q and the OnePlus 8
+	 * exposes Qualcomm's 17cb:010c subsystem ID matched by foxconn-sdx55,
+	 * but requires AP BHI/Sahara boot.
+	 */
+	if (pdev->vendor == PCI_VENDOR_ID_QCOM && pdev->device == 0x0306) {
+		if (of_machine_is_compatible("samsung,r8q"))
+			info = &mhi_samsung_r8q_sdx55_info;
+		else if (of_machine_is_compatible("oneplus,instantnoodle"))
+			info = &mhi_oneplus_sdx55_info;
+	}
+
 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
 
 	/* mhi_pdev.mhi_cntrl must be zero-initialized */
@@ -1340,6 +1535,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 
 	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+	mhi_pdev->info = info;
 
 	if (pdev->is_virtfn && info->vf_config)
 		mhi_cntrl_config = info->vf_config;
@@ -1361,6 +1557,10 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->fw_image = info->fw;
 	mhi_cntrl->edl_image = info->edl;
 
+	mhi_cntrl->no_m2 = info->no_m2;
+	mhi_cntrl->sbl_quirks = info->sbl_quirks;
+	if (info == &mhi_samsung_r8q_sdx55_info || info == &mhi_oneplus_sdx55_info)
+		mhi_cntrl->sfr_len = 256;
 	mhi_cntrl->read_reg = mhi_pci_read_reg;
 	mhi_cntrl->write_reg = mhi_pci_write_reg;
 	mhi_cntrl->status_cb = mhi_pci_status_cb;
@@ -1390,6 +1590,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return err;
 
 	pci_set_drvdata(pdev, mhi_pdev);
+
+	if (info->no_aspm)
+		pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
 
 	/* Have stored pci confspace at hand for restore in sudden PCI error.
 	 * cache the state locally and discard the PCI core one.
@@ -1421,6 +1624,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (pdev->is_physfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
+	/* Start event ring polling for devices with unreliable MSI */
+	if (info->poll_events) {
+		INIT_DELAYED_WORK(&mhi_pdev->poll_work, mhi_pci_poll_worker);
+		schedule_delayed_work(&mhi_pdev->poll_work,
+				      msecs_to_jiffies(MHI_PCI_POLL_INTERVAL_MS));
+		dev_info(&pdev->dev, "Event ring polling enabled\n");
+	}
+
 	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
 	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
@@ -1449,6 +1660,8 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	if (pdev->is_physfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 	cancel_work_sync(&mhi_pdev->recovery_work);
+	if (mhi_pdev->info && mhi_pdev->info->poll_events)
+		cancel_delayed_work_sync(&mhi_pdev->poll_work);
 
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
@@ -1516,7 +1729,10 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 		return;
 	}
 
-	err = mhi_sync_power_up(mhi_cntrl);
+	if (mhi_pdev->info && mhi_pdev->info->async_recovery)
+		err = mhi_async_power_up(mhi_cntrl);
+	else
+		err = mhi_sync_power_up(mhi_cntrl);
 	if (err) {
 		dev_err(&pdev->dev, "failed to power up MHI controller\n");
 		mhi_unprepare_after_power_down(mhi_cntrl);
@@ -1526,6 +1742,11 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
 	if (pdev->is_physfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+
+	/* Resume event ring polling */
+	if (mhi_pdev->info && mhi_pdev->info->poll_events)
+		schedule_delayed_work(&mhi_pdev->poll_work,
+				      msecs_to_jiffies(MHI_PCI_POLL_INTERVAL_MS));
 }
 
 static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
@@ -1665,8 +1886,23 @@ err_recovery:
 
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
+	unsigned long end = jiffies + msecs_to_jiffies(500);
+	int err;
+
 	pm_runtime_disable(dev);
-	return mhi_pci_runtime_suspend(dev);
+
+	/* A message on its way takes milliseconds: no reason not to suspend */
+	do {
+		err = mhi_pci_runtime_suspend(dev);
+		if (!err)
+			return 0;
+		msleep(20);
+	} while (time_before(jiffies, end));
+
+	/* No resume follows a failed suspend */
+	pm_runtime_enable(dev);
+
+	return err;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)

@@ -14,6 +14,7 @@
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
 #include <dt-bindings/usb/pd.h>
 #include "sm8250.dtsi"
 #include "pm8150.dtsi"
@@ -144,6 +145,24 @@
 
 
 	reserved-memory {
+		/* rmtfs hands this window's address to the modem over QMI */
+		rmtfs_mem: rmtfs-region {
+			compatible = "qcom,rmtfs-mem";
+			alloc-ranges = <0x0 0xc0000000 0x0 0x40000000>;
+			size = <0x0 0x200000>;
+			no-map;
+
+			qcom,client-id = <1>;
+		};
+
+		/* The DSP and the modem exchange a call's voice packets here */
+		voice_mailbox_mem: voice-mailbox-region {
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			alignment = <0x0 0x20000>;
+			size = <0x0 0x20000>;
+			no-map;
+		};
+
 		mpss_efs_mem: memory@80600000 {
 			reg = <0x0 0x80600000 0x0 0x100000>;
 			no-map;
@@ -769,6 +788,13 @@
 		link-name = "MultiMedia3";
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+		};
+	};
+
+	voicemmode1-dai-link {
+		link-name = "VoiceMMode1";
+		cpu {
+			sound-dai = <&q6voicedai VOICEMMODE1>;
 		};
 	};
 
@@ -1622,9 +1648,34 @@
 	};
 };
 
+/*
+ * The SDX55M's writes pass apps_smmu, so an MSI never reaches the DWC's own
+ * receiver. Send them to the GIC, as stock does: SPIs 832-863 (INTID
+ * 864-895) through the alias frame at 0x17a10000. Nothing on the CPU side
+ * may read that frame: it powered off a Galaxy S20 FE (omamobile's r8q).
+ */
+&intc {
+	msi-controller;
+	#msi-cells = <0>;
+	mbi-ranges = <864 32>;
+	mbi-alias = <0x0 0x17a10000>;
+};
+
+/* The PCIe GDSCs vote for CX through GCC; stock runs it at the top corner */
+&gcc {
+	power-domains = <&rpmhpd RPMHPD_CX>;
+};
+
 &pcie2 {
 	vdda-supply = <&vreg_l9a_1p2>;
 	vddpe-3v3-supply = <&vreg_l11c_3p3>;
+
+	/* The modem leaves its SBL only while AP2MDM_STATUS is high */
+	pinctrl-0 = <&pcie2_default_state &mdm2ap_default &ap2mdm_default>;
+
+	msi-parent = <&intc>;
+	required-opps = <&rpmhpd_opp_low_svs>;
+	max-link-speed = <1>;
 	status = "okay";
 };
 
@@ -1814,6 +1865,8 @@
 &pm8150b_charger {
 	status = "okay";
 	monitored-battery = <&battery>;
+	power-supplies = <&pm8150b_typec>;
+	qcom,fuel-gauge = <&smart_battery>;
 };
 
 &pm8150l_adc {
@@ -1882,6 +1935,24 @@
 	status = "okay";
 };
 
+&q6cvp {
+	status = "okay";
+};
+
+&q6cvs {
+	status = "okay";
+};
+
+&q6mvm {
+	status = "okay";
+
+	mailbox {
+		compatible = "qcom,q6voice-mailbox";
+		iommus = <&apps_smmu 0x1801 0x0>;
+		memory-region = <&voice_mailbox_mem>;
+	};
+};
+
 &qupv3_id_0 {
 	status = "okay";
 };
@@ -1896,6 +1967,32 @@
 
 &tlmm {
 	gpio-reserved-ranges = <28 4>, <40 4>;
+
+	mdm2ap_default: mdm2ap-default-state {
+		pins = "gpio1", "gpio3";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	/* Status high: the host is alive. Error line low: it has not crashed */
+	ap2mdm_default: ap2mdm-default-state {
+		status-pins {
+			pins = "gpio56";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-disable;
+			output-high;
+		};
+
+		errfatal-pins {
+			pins = "gpio57";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-disable;
+			output-low;
+		};
+	};
 
 	bt_en_state: bt-default-state {
 		pins = "gpio21";
